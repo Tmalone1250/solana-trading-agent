@@ -1,0 +1,555 @@
+"""Offline-only adaptive paper execution and portfolio boundary (CGPT-001)."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
+from typing import Annotated, Literal
+from uuid import UUID
+
+import httpx
+from pydantic import (
+    AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat,
+    PositiveInt, StringConstraints, model_validator,
+)
+
+from config import LAMPORTS_PER_SOL, SOL_MINT, AgentConfig
+from breakout_ignition import normalize_and_filter_candles
+from db import AgentDatabase, utc_now
+from executor_node import (
+    AUTHORITATIVE_APPROVAL_PRICE_SOURCE, E4AValidationError,
+    _evaluate_e4b_route_pool, _parse_strict_int,
+    _validate_e4a_approval_provenance, _validate_e4a_quote_receipt,
+    _validate_e4a_quote_timing_and_expiry, _validate_e4e_pre_execution_safety,
+    extract_raw_price_impact, fetch_jupiter_order,
+)
+from ohlcv_client import OhlcvFetchResult, evaluate_ohlcv_provenance
+from state import ActivePosition, FocusState, PendingOrder, is_valid_pool_address
+from state_ledger import get_inflight_buy_reservations
+
+Positive = Annotated[FiniteFloat, Field(gt=0)]
+Nonnegative = Annotated[FiniteFloat, Field(ge=0)]
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+AtomicAmount = Annotated[int, Field(gt=0, le=2**63 - 1)]
+
+
+class AdaptiveRejected(ValueError):
+    """The order failed the adaptive paper policy."""
+
+
+class _OfflineAgentConfig(AgentConfig):
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+    ):
+        return (init_settings,)
+
+
+class AdaptivePaperProfile(BaseModel):
+    """Strict JSON configuration with synthetic endpoints and no credential inputs."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    execution_mode: Literal["paper"]
+    starting_sol: Positive = 3.0
+    trade_sol: Positive = 0.1
+    max_positions: PositiveInt = 10
+    max_exposure_sol: Positive = 1.0
+    min_cash_sol: Nonnegative = 0.5
+    tx_fee_sol: Nonnegative
+    daily_loss_fraction: Annotated[FiniteFloat, Field(gt=0, le=1)]
+    approval_age_seconds: Positive
+    price_age_seconds: Positive
+    safety_age_seconds: Positive
+    quote_age_seconds: Positive
+    max_entry_drift_pct: Nonnegative
+    max_negative_entry_drift_pct: Nonnegative
+    max_worst_case_drift_pct: Nonnegative
+    max_impact_pct: Nonnegative
+    max_slippage_bps: Annotated[int, Field(ge=0, le=10000)]
+    min_block_headroom: Annotated[int, Field(ge=0)]
+
+    @model_validator(mode="after")
+    def validate_budget(self):
+        for value in (
+            self.starting_sol, self.trade_sol, self.max_exposure_sol,
+            self.min_cash_sol, self.tx_fee_sol,
+        ):
+            atoms = Decimal(str(value)) * LAMPORTS_PER_SOL
+            if atoms != atoms.to_integral_value() or atoms > 2**53 - 1:
+                raise ValueError("SOL amounts must be representable in atomic units")
+        if self.trade_sol > self.max_exposure_sol:
+            raise ValueError("Trade size exceeds the nominal exposure limit")
+        if self.starting_sol < self.trade_sol + self.tx_fee_sol + self.min_cash_sol:
+            raise ValueError("Starting cash cannot fund one trade, fee and reserve")
+        return self
+
+    def execution_checks(self) -> AgentConfig:
+        return _OfflineAgentConfig(
+            EXECUTION_MODE="paper",
+            JUPITER_BASE_URL="https://jupiter.invalid",
+            JUPITER_TOKENS_V2_BASE_URL="https://tokens.invalid",
+            RUGCHECK_BASE_URL="https://rugcheck.invalid",
+            SOLANA_RPC_URL="https://rpc.invalid",
+            WHALE_STRATEGY_ENABLED=False,
+            ENABLE_X_DISCOVERY=False,
+            ENABLE_HELIUS_WHALE_WEBHOOK=False,
+            MAX_BUY_APPROVAL_AGE_SECONDS=self.approval_age_seconds,
+            MAX_APPROVAL_PRICE_AGE_SECONDS=self.price_age_seconds,
+            PRE_EXECUTION_SAFETY_TTL_SECONDS=self.safety_age_seconds,
+            MAX_QUOTE_AGE_SECONDS=self.quote_age_seconds,
+            MAX_ENTRY_PRICE_DRIFT_PCT=self.max_entry_drift_pct,
+            MAX_NEGATIVE_ENTRY_DRIFT_PCT=self.max_negative_entry_drift_pct,
+            MAX_WORST_CASE_ENTRY_DRIFT_PCT=self.max_worst_case_drift_pct,
+            MAX_ENTRY_PRICE_IMPACT_PCT=self.max_impact_pct,
+            MAX_ACCEPTED_SLIPPAGE_BPS=self.max_slippage_bps,
+            MIN_BLOCK_HEIGHT_HEADROOM=self.min_block_headroom,
+            REQUIRE_PINNED_POOL_ROUTE_IN_PAPER=True,
+        )
+
+
+def load_adaptive_profile(
+    config_path: Path, db_path: Path, *, resume: bool = False,
+) -> AdaptivePaperProfile:
+    if not config_path.is_absolute() or not config_path.name.endswith(".adaptive.json"):
+        raise ValueError("Specify an absolute .adaptive.json profile path")
+    if config_path.resolve() != config_path or not config_path.is_file():
+        raise ValueError("Expected a regular, canonical adaptive profile file")
+    profile = AdaptivePaperProfile.model_validate_json(config_path.read_bytes())
+    if (
+        not db_path.is_absolute()
+        or not db_path.name.endswith(".adaptive.duckdb")
+        or db_path.resolve() != db_path
+        or not db_path.parent.parent.is_dir()
+    ):
+        raise ValueError("Specify an absolute, canonical .adaptive.duckdb path")
+    if resume:
+        if not db_path.is_file() or db_path.stat().st_nlink != 1:
+            raise ValueError("Expected a dedicated adaptive database file")
+    elif db_path.parent.exists():
+        raise ValueError("New adaptive databases require a new directory")
+    return profile
+
+
+class _AdaptiveInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+
+class EntryApproval(_AdaptiveInput):
+    order_id: UUID
+    mint: Name
+    symbol: Name
+    pool: Name
+    dex: Name
+    evidence_version: PositiveInt
+    amount_atomic: AtomicAmount
+    approved_at: AwareDatetime
+    price_observed_at: AwareDatetime
+    price_native: Positive
+    decimals: Annotated[int, Field(ge=0, le=18)]
+
+
+class AdaptiveBuy(_AdaptiveInput):
+    side: Literal["BUY"] = "BUY"
+    order_id: UUID
+    mint: Name
+    evidence_version: PositiveInt
+
+
+class AdaptiveSell(_AdaptiveInput):
+    side: Literal["SELL"] = "SELL"
+    order_id: UUID
+    lifecycle_id: UUID
+    position_version: PositiveInt
+    amount_atomic: AtomicAmount
+    reason: Literal["PROTECTION", "DISCRETIONARY_EXIT"]
+
+
+class PositionObservation(_AdaptiveInput):
+    observed_at: AwareDatetime
+    mark_sol: Nonnegative | None
+    liquidity_usd: Nonnegative | None
+
+
+@dataclass(frozen=True)
+class CandleEvidence:
+    pool: str
+    interval_seconds: Literal[60, 300]
+    candle_open_epoch: int
+    fetch: OhlcvFetchResult
+
+
+@dataclass(frozen=True)
+class _Approval:
+    evidence: EntryApproval
+    candle: CandleEvidence | None
+
+
+class AdaptivePaperRuntime:
+    """Single-owner offline seam. All transport calls go through the injected mock handler."""
+
+    def __init__(self, config_path: Path, db_path: Path, *, handler, resume: bool = False):
+        self.profile = load_adaptive_profile(config_path, db_path, resume=resume)
+        if not callable(handler):
+            raise TypeError("An offline HTTP handler is required")
+        self._config = self.profile.execution_checks()
+        self._transport = httpx.MockTransport(handler)
+        self._approvals: dict[str, _Approval] = {}
+        self._evidence_versions: dict[str, int] = {}
+        self._exit_claims: set[str] = set()
+        self._directory_fd = self._own_directory(db_path, resume)
+        try:
+            self._db = self._open_database(db_path, resume)
+        except BaseException:
+            os.close(self._directory_fd)
+            raise
+
+    def _own_directory(self, db_path: Path, resume: bool) -> int:
+        if not resume:
+            db_path.parent.mkdir(mode=0o700, exist_ok=False)
+        fd = os.open(db_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _open_database(self, db_path: Path, resume: bool) -> AgentDatabase:
+        marker = db_path.parent / ".chibi-adaptive-paper"
+        digest = sha256(self.profile.model_dump_json().encode()).hexdigest()
+        expected_marker = f"CGPT-001\n{db_path.name}\n{digest}\n"
+        if resume and (
+            marker.is_symlink() or not marker.is_file() or marker.read_text() != expected_marker
+            or Path(f"{db_path}.wal").is_symlink()
+        ):
+            raise ValueError("Adaptive database ownership or profile does not match")
+        db = AgentDatabase(str(db_path), starting_sol=self.profile.starting_sol)
+        try:
+            if resume:
+                db._conn.execute("SELECT order_id FROM adaptive_fills LIMIT 0")
+                db._conn.execute("SELECT status FROM adaptive_exit_attempts LIMIT 0")
+            else:
+                db._conn.execute(
+                    "CREATE TABLE adaptive_fills (order_id VARCHAR PRIMARY KEY, mint VARCHAR, side VARCHAR, quote JSON)"
+                )
+                db._conn.execute(
+                    "CREATE TABLE adaptive_exit_attempts (order_id VARCHAR, lifecycle_id VARCHAR, "
+                    "attempted_at TIMESTAMPTZ, status VARCHAR)"
+                )
+                with marker.open("x") as stream:
+                    stream.write(expected_marker)
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    def close(self) -> None:
+        if self._directory_fd is not None:
+            self._db.close()
+            os.close(self._directory_fd)
+            self._directory_fd = None
+
+    def portfolio(self) -> dict:
+        return self._db.get_state()
+
+    def closed_trades(self) -> list[dict]:
+        return self._db.get_recent_closed_trades()
+
+    def _check_candle(self, approval: EntryApproval, candle: CandleEvidence, now: datetime) -> None:
+        if candle.pool != approval.pool or candle.interval_seconds not in (60, 300):
+            raise AdaptiveRejected("CANDLE_POOL_OR_INTERVAL_MISMATCH")
+        as_of = approval.approved_at.timestamp()
+        ok, _ = evaluate_ohlcv_provenance(
+            candle.fetch, decision_timestamp=now.timestamp(),
+            max_cache_age_seconds=self.profile.price_age_seconds, clock_skew_seconds=0,
+        )
+        fetched_at = candle.fetch.fetched_at
+        if not ok or not isinstance(fetched_at, (int, float)) or not math.isfinite(fetched_at):
+            raise AdaptiveRejected("INELIGIBLE_CANDLE_PROVENANCE")
+        closed_at = candle.candle_open_epoch + candle.interval_seconds
+        if not (0 < closed_at <= candle.fetch.last_ok_at <= fetched_at <= as_of):
+            raise AdaptiveRejected("CANDLE_NOT_CLOSED_AT_OBSERVATION")
+        rows, _, _ = normalize_and_filter_candles(
+            candle.fetch.candles, bar_minutes=candle.interval_seconds // 60,
+            decision_timestamp=as_of,
+        )
+        if not any(row["timestamp"] == candle.candle_open_epoch for row in rows):
+            raise AdaptiveRejected("CANDLE_MISSING_FROM_EVIDENCE")
+
+    def approve(self, approval: EntryApproval, *, candle: CandleEvidence | None = None) -> None:
+        """Register the authoritative version produced by an upstream deterministic caller."""
+        approval = EntryApproval.model_validate(approval.model_dump())
+        if (
+            approval.mint == SOL_MINT
+            or not is_valid_pool_address(approval.mint)
+            or not is_valid_pool_address(approval.pool, mint=approval.mint)
+        ):
+            raise AdaptiveRejected("INVALID_CANONICAL_POOL_OR_MINT")
+        if approval.amount_atomic != round(self.profile.trade_sol * LAMPORTS_PER_SOL):
+            raise AdaptiveRejected("INVALID_TRADE_SIZE")
+        snapshot = _Approval(approval, deepcopy(candle))
+        self._validate_approval(snapshot, utc_now())
+        with self._db._lock:
+            if approval.evidence_version <= self._evidence_versions.get(approval.mint, 0):
+                raise AdaptiveRejected("EVIDENCE_VERSION_NOT_ADVANCED")
+            self._evidence_versions[approval.mint] = approval.evidence_version
+            self._approvals[approval.mint] = snapshot
+
+    def invalidate_approval(self, mint: str, version: int) -> bool:
+        """Revoke an approval when newer evidence cannot support an entry."""
+        if not is_valid_pool_address(mint) or type(version) is not int:
+            return False
+        with self._db._lock:
+            if version <= self._evidence_versions.get(mint, 0):
+                return False
+            self._evidence_versions[mint] = version
+            self._approvals.pop(mint, None)
+            return True
+
+    def _validate_approval(self, snapshot: _Approval, now: datetime) -> PendingOrder:
+        a = snapshot.evidence
+        if not a.price_observed_at <= a.approved_at <= now:
+            raise AdaptiveRejected("APPROVAL_TIME_ORDER_INVALID")
+        if snapshot.candle is not None:
+            self._check_candle(a, snapshot.candle, now)
+        order = PendingOrder(
+            side="BUY", mint=a.mint, symbol=a.symbol, pair_address=a.pool, dex_id=a.dex,
+            amount_atomic=a.amount_atomic, reason="ADAPTIVE_ENTRY", strategy="ADAPTIVE_PAPER",
+            target_state_after_fill=FocusState.IN_POSITION,
+            approved_at=a.approved_at.isoformat(), approval_price_observed_at=a.price_observed_at.isoformat(),
+            approval_pair_address=a.pool, approval_price_native=a.price_native,
+            approval_price_source=AUTHORITATIVE_APPROVAL_PRICE_SOURCE, token_decimals=a.decimals,
+        )
+        _validate_e4a_approval_provenance(order, self._config, now_dt=now, adaptive=True)
+        return order
+
+    def _position(self, lifecycle_id: str) -> dict | None:
+        book = self._db.get_state()["chart_positions"]
+        return next((p for p in book if p.get("lifecycle_id") == lifecycle_id), None)
+
+    def observe(self, lifecycle_id: UUID, version: int, observation: PositionObservation) -> bool:
+        """Patch mark-only data against the current lifecycle and version under lock."""
+        observation = PositionObservation.model_validate(observation.model_dump())
+        observed_at = observation.observed_at
+        if observed_at > utc_now() or type(version) is not int:
+            return False
+        identity = str(lifecycle_id)
+        db = self._db
+        with db._lock:
+            position = self._position(identity)
+            if (
+                position is None or position["position_version"] != version
+                or identity in self._exit_claims
+                or observed_at < datetime.fromisoformat(position["opened_at"])
+                or (position.get("observation") and observed_at <= datetime.fromisoformat(
+                    position["observation"]["observed_at"]
+                ))
+            ):
+                return False
+            position["position_version"] = version + 1
+            position["observation"] = observation.model_dump(mode="json")
+            book = db.get_state()["chart_positions"]
+            book = [position if p.get("lifecycle_id") == identity else p for p in book]
+            db.update_lane_positions_only(lane="chart", positions=book)
+            return True
+
+    async def _quote(self, order: PendingOrder, client: httpx.AsyncClient) -> tuple[dict, int, datetime]:
+        is_buy = order.side == "BUY"
+        input_mint, output_mint = (SOL_MINT, order.mint) if is_buy else (order.mint, SOL_MINT)
+        requested_at = utc_now()
+        response = await fetch_jupiter_order(
+            input_mint=input_mint, output_mint=output_mint, amount_atomic=order.amount_atomic,
+            config=self._config, client=client,
+        )
+        if (
+            not isinstance(response, dict)
+            or response.get("inputMint") != input_mint
+            or response.get("outputMint") != output_mint
+            or _parse_strict_int(response.get("inAmount"), "IN_AMOUNT") != order.amount_atomic
+        ):
+            raise AdaptiveRejected("QUOTE_IDENTITY_OR_QUANTITY_MISMATCH")
+        out = _parse_strict_int(response.get("outAmount"), "OUT_AMOUNT")
+        threshold = _parse_strict_int(response.get("otherAmountThreshold"), "OTHER_AMOUNT_THRESHOLD")
+        if not threshold <= out <= 2**53 - 1:
+            raise AdaptiveRejected("INVALID_QUOTE_OUTPUT_BOUNDS")
+        _, _, _, rejection = _evaluate_e4b_route_pool(order, response)
+        if rejection:
+            raise AdaptiveRejected(rejection)
+        target_key = "outputMint" if is_buy else "inputMint"
+        if not any(hop["swapInfo"].get(target_key) == order.mint for hop in response["routePlan"]):
+            raise AdaptiveRejected("WRONG_TARGET_ROUTE_DIRECTION")
+        if is_buy:
+            await _validate_e4a_quote_receipt(
+                order, response, out, self._config, quote_received_at=requested_at,
+                client=client, adaptive=True,
+            )
+        else:
+            await _validate_e4a_quote_timing_and_expiry(
+                response, self._config, quote_received_at=requested_at, client=client,
+                stage="PAPER_EXIT", is_live=False,
+            )
+        return response, out, requested_at
+
+    def _assert_unfilled(self, order_id: UUID) -> None:
+        if self._db._conn.execute(
+            "SELECT 1 FROM adaptive_fills WHERE order_id = ?", [str(order_id)]
+        ).fetchone():
+            raise AdaptiveRejected("ORDER_ALREADY_SETTLED")
+
+    def _assert_quote_age(self, requested_at: datetime) -> None:
+        if (utc_now() - requested_at).total_seconds() > self.profile.quote_age_seconds:
+            raise AdaptiveRejected("STALE_QUOTE_AT_SETTLEMENT")
+
+    async def execute(self, request: AdaptiveBuy | AdaptiveSell) -> None:
+        # Type and validation block legacy, partial, reentry and malformed constructed orders.
+        async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
+            if type(request) is AdaptiveBuy:
+                await self._buy(AdaptiveBuy.model_validate(request.model_dump()), client)
+            elif type(request) is AdaptiveSell:
+                await self._sell(AdaptiveSell.model_validate(request.model_dump()), client)
+            else:
+                raise TypeError("Expected an explicitly typed adaptive BUY or full SELL")
+
+    async def _buy(self, request: AdaptiveBuy, client: httpx.AsyncClient) -> None:
+        db = self._db
+        fee = self.profile.tx_fee_sol
+        with db._lock:
+            self._assert_unfilled(request.order_id)
+            snapshot = self._approvals.get(request.mint)
+            if snapshot is None or (
+                snapshot.evidence.evidence_version != request.evidence_version
+                or snapshot.evidence.order_id != request.order_id
+            ):
+                raise AdaptiveRejected("MISSING_OR_STALE_APPROVAL")
+            order = self._validate_approval(snapshot, utc_now())
+            if db._conn.execute(
+                "SELECT 1 FROM adaptive_fills WHERE side = 'BUY' AND mint = ?", [request.mint]
+            ).fetchone():
+                raise AdaptiveRejected("REENTRY_DISABLED")
+            spent = order.amount_atomic / LAMPORTS_PER_SOL
+            reservation, rejection = db.reserve_buy_slot(
+                lane="chart", mint=request.mint, required_sol=spent, tx_fee_sol=fee,
+                max_lane_positions=self.profile.max_positions, max_open_positions=self.profile.max_positions,
+                daily_max_loss_pct=self.profile.daily_loss_fraction,
+                paper_min_sol_reserve=self.profile.min_cash_sol,
+                max_nominal_exposure_sol=self.profile.max_exposure_sol,
+            )
+            if reservation is None:
+                raise AdaptiveRejected(rejection)
+        try:
+            safety_started = utc_now()
+            await _validate_e4e_pre_execution_safety(
+                order, config=self._config, db=db, client=client, adaptive=True,
+            )
+            quote, out, requested_at = await self._quote(order, client)
+            with db._lock:
+                self._assert_unfilled(request.order_id)
+                if self._approvals.get(request.mint) is not snapshot:
+                    raise AdaptiveRejected("APPROVAL_SUPERSEDED")
+                now = utc_now()
+                self._validate_approval(snapshot, now)
+                self._assert_quote_age(requested_at)
+                if (now - safety_started).total_seconds() > self.profile.safety_age_seconds:
+                    raise AdaptiveRejected("STALE_EXECUTION_SAFETY")
+                state = db.get_state()
+                if state["daily_pnl_sol"] <= -state["daily_start_sol"] * self.profile.daily_loss_fraction:
+                    raise AdaptiveRejected("DAILY_MAX_LOSS_HIT_AT_SETTLEMENT")
+                reserved_atoms = sum(
+                    round(item["sol_amount"] * LAMPORTS_PER_SOL)
+                    for item in get_inflight_buy_reservations(db.db_path)
+                    if item["owner_active"]
+                )
+                free_atoms = round(state["sol_balance"] * LAMPORTS_PER_SOL) - reserved_atoms
+                if free_atoms < round(self.profile.min_cash_sol * LAMPORTS_PER_SOL):
+                    raise AdaptiveRejected("INSUFFICIENT_SOL_WITH_PAPER_RESERVE_AT_SETTLEMENT")
+                opened = now.isoformat()
+                position = ActivePosition(
+                    mint=order.mint, symbol=order.symbol, token_amount=out, decimals=order.token_decimals,
+                    entry_sol=spent, opened_at=opened, pair_address=order.pair_address, dex_id=order.dex_id,
+                    strategy=order.strategy, entry_fee_sol=fee, accumulated_fees_sol=fee,
+                    fee_accounting_status="PAPER_ASSUMED",
+                ).model_dump()
+                position.update(lifecycle_id=str(request.order_id), position_version=1)
+                self._settle(request.order_id, order, opened, quote, requested_at, out, spent, -spent - fee, -fee, position)
+        finally:
+            db.release_buy_reservation(reservation)
+
+    async def _sell(self, request: AdaptiveSell, client: httpx.AsyncClient) -> None:
+        db = self._db
+        identity = str(request.lifecycle_id)
+        with db._lock:
+            self._assert_unfilled(request.order_id)
+            position = self._position(identity)
+            if position is None or (
+                position["position_version"] != request.position_version
+                or position["token_amount"] != request.amount_atomic
+            ):
+                raise AdaptiveRejected("POSITION_IDENTITY_VERSION_OR_QUANTITY_CHANGED")
+            if identity in self._exit_claims:
+                raise AdaptiveRejected("EXIT_ALREADY_IN_FLIGHT")
+            self._exit_claims.add(identity)
+        status = "RETRYABLE_FAILURE"
+        try:
+            order = PendingOrder(
+                side="SELL", mint=position["mint"], symbol=position["symbol"],
+                pair_address=position["pair_address"], dex_id=position["dex_id"],
+                amount_atomic=request.amount_atomic, reason=request.reason,
+                strategy="ADAPTIVE_PAPER", target_state_after_fill=FocusState.SCANNING,
+            )
+            quote, out, requested_at = await self._quote(order, client)
+            with db._lock:
+                self._assert_quote_age(requested_at)
+                self._assert_unfilled(request.order_id)
+                if self._position(identity) != position:
+                    raise AdaptiveRejected("POSITION_CHANGED_BEFORE_SETTLEMENT")
+                received = out / LAMPORTS_PER_SOL
+                cash_delta = received - self.profile.tx_fee_sol
+                if db.get_state()["sol_balance"] + cash_delta < 0:
+                    raise AdaptiveRejected("INSUFFICIENT_CASH_FOR_EXIT_FEE")
+                pnl = round(cash_delta - position["remaining_cost_basis_sol"], 9)
+                self._settle(request.order_id, order, position["opened_at"], quote, requested_at, out, received, cash_delta, pnl)
+                status = "SETTLED"
+        finally:
+            with db._lock:
+                self._exit_claims.discard(identity)
+                if status != "SETTLED":
+                    db._conn.execute(
+                        "INSERT INTO adaptive_exit_attempts VALUES (?, ?, ?, ?)",
+                        [str(request.order_id), identity, utc_now(), status],
+                    )
+
+    def _settle(
+        self, order_id: UUID, order: PendingOrder, opened: str, quote: dict, requested_at: datetime, out: int,
+        sol_value: float, cash_delta: float, pnl_delta: float, position: dict | None = None,
+    ) -> None:
+        self._db.apply_trade_settlement(
+            lane="chart", side=order.side, mint=order.mint, opened_at=opened,
+            sol_delta=cash_delta, pnl_delta=pnl_delta, new_pos_dict=position,
+            adaptive_order_id=str(order_id),
+            adaptive_quote_evidence=json.dumps({
+                "source": "JUPITER_ORDER", "requested_at": requested_at.isoformat(),
+                "input_mint": quote["inputMint"], "output_mint": quote["outputMint"],
+                "in_amount": order.amount_atomic, "out_amount": out,
+                "min_out_amount": int(quote["otherAmountThreshold"]),
+                "router": quote["router"], "pool": order.pair_address,
+                "last_valid_block_height": int(quote["lastValidBlockHeight"]),
+            }),
+            reconciled_trade_row={
+                "mode": "paper", "side": order.side, "mint": order.mint, "symbol": order.symbol,
+                "in_amount": order.amount_atomic, "out_amount": out, "sol_value": sol_value,
+                "reason": order.reason, "strategy": order.strategy, "opened_at": opened,
+                "pnl_sol": pnl_delta if order.side == "SELL" else None,
+                "pair_address": order.pair_address, "dex_id": order.dex_id,
+                "tx_fee_sol": self.profile.tx_fee_sol, "fee_status": "PAPER_ASSUMED",
+                "jupiter_price_impact_raw": extract_raw_price_impact(quote),
+            },
+        )

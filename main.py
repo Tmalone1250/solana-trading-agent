@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
+from pathlib import Path
 
 import httpx
 import uvicorn
@@ -178,5 +180,25 @@ async def main() -> None:
         db.close()
 
 
+def _entrypoint() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adaptive-paper-config", type=Path)
+    parser.add_argument("--adaptive-paper-db", type=Path)
+    args = parser.parse_args()
+    if args.adaptive_paper_config is None and args.adaptive_paper_db is None:
+        asyncio.run(main())
+        return
+    if args.adaptive_paper_config is None or args.adaptive_paper_db is None:
+        parser.error("adaptive paper requires both explicit paths")
+
+    from adaptive_paper import load_adaptive_profile
+
+    try:
+        load_adaptive_profile(args.adaptive_paper_config, args.adaptive_paper_db)
+    except ValueError:
+        parser.error("invalid adaptive paper profile or database path")
+    parser.exit(2, "Adaptive paper service startup is disabled. Use the offline test seam.\n")
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    _entrypoint()

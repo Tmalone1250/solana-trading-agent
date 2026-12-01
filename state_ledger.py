@@ -288,6 +288,8 @@ def reserve_buy_slot(
     balance_divergence_warn_sol: Optional[float] = None,
     now_dt: Optional[datetime] = None,
     owner_task_id: Optional[str] = None,
+    paper_min_sol_reserve: float = 0.0,
+    max_nominal_exposure_sol: Optional[float] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """Atomically verify cooldown, daily-loss, duplicate-mint, lane/global caps, and fee-aware free SOL.
 
@@ -374,7 +376,15 @@ def reserve_buy_slot(
         fee_headroom = max(0.0, float(tx_fee_sol or 0.0))
         total_required = float(required_sol) + fee_headroom
         reserved_sol = sum(float(r["sol_amount"]) for r in active_res) + sum(float(d["sol_amount"]) for d in orphan_durable)
-        duck_avail_sol = sol_bal - reserved_sol
+        duck_avail_sol = sol_bal - reserved_sol - paper_min_sol_reserve
+        if max_nominal_exposure_sol is not None:
+            open_nominal = sum(round(p["remaining_cost_basis_sol"] * 1e9) for p in chart_list + whale_list)
+            pending_nominal = sum(round(r.get("nominal_sol", r["sol_amount"]) * 1e9) for r in active_res)
+            pending_nominal += sum(round(d["sol_amount"] * 1e9) for d in orphan_durable)
+            if open_nominal + pending_nominal + round(required_sol * 1e9) > round(max_nominal_exposure_sol * 1e9):
+                return None, "NOMINAL_EXPOSURE_LIMIT"
+            if round(duck_avail_sol * 1e9) < round(total_required * 1e9):
+                return None, "INSUFFICIENT_SOL_WITH_PAPER_RESERVE"
 
         if live_wallet_sol is not None:
             if not math.isfinite(live_wallet_sol) or live_wallet_sol < 0.0:
@@ -406,6 +416,7 @@ def reserve_buy_slot(
                 "lane": lane,
                 "mint": mint,
                 "sol_amount": total_required,
+                "nominal_sol": required_sol,
                 "created_ts": time.monotonic(),
                 "state": RESERVATION_STATE_ACTIVE,
                 "owner_task_ref": task_ref,
@@ -495,6 +506,8 @@ def apply_trade_settlement(
     reconciled_trade_row: Optional[dict[str, Any]] = None,
     fallback_base_sol: Optional[float] = None,
     fallback_base_pnl: Optional[float] = None,
+    adaptive_order_id: Optional[str] = None,
+    adaptive_quote_evidence: Optional[str] = None,
 ) -> dict[str, Any]:
     """Atomically apply SOL/PnL deltas and upsert/remove the target position by (mint, opened_at) under db._lock."""
     with db._lock:
@@ -522,12 +535,21 @@ def apply_trade_settlement(
                     sol_bal = float(fallback_base_sol)
                     daily_pnl = float(fallback_base_pnl or 0.0)
 
-            new_sol = round(max(0.0, sol_bal + float(sol_delta)), 6)
-            new_pnl = round(daily_pnl + float(pnl_delta), 6)
+            precision = 9 if adaptive_order_id is not None else 6
+            new_sol = round(max(0.0, sol_bal + float(sol_delta)), precision)
+            new_pnl = round(daily_pnl + float(pnl_delta), precision)
 
             target_ref = {"mint": mint, "opened_at": opened_at or ""}
             side_up = side.upper()
             is_keep = side_up in ("BUY", "PARTIAL_SELL") and new_pos_dict is not None and int(new_pos_dict.get("token_amount") or 0) > 0
+            if adaptive_order_id is not None:
+                if reconciled_trade_row is None or adaptive_quote_evidence is None:
+                    raise ValueError("Adaptive settlement requires trade and quote evidence")
+                _insert_reconciled_trade_locked(db._conn, reconciled_trade_row)
+                db._conn.execute(
+                    "INSERT INTO adaptive_fills VALUES (?, ?, ?, ?)",
+                    [adaptive_order_id, mint, side_up, adaptive_quote_evidence],
+                )
 
             if lane == "whale":
                 kept = [p for p in whale_list if isinstance(p, dict) and not _pos_identity_match(p, target_ref)]
@@ -592,7 +614,7 @@ def apply_trade_settlement(
                     "whale_position": wh_p, "whale_positions": whale_list,
                 }
 
-            if reconciled_trade_row is not None:
+            if reconciled_trade_row is not None and adaptive_order_id is None:
                 _insert_reconciled_trade_locked(db._conn, reconciled_trade_row)
                 db._conn.execute("DELETE FROM active_watchlist WHERE mint = ?", [mint])
 

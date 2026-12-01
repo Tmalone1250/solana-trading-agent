@@ -145,9 +145,10 @@ def _validate_e4a_approval_provenance(
     config: AgentConfig,
     *,
     now_dt: datetime,
+    adaptive: bool = False,
 ) -> None:
     """Validate pre-quote approval provenance, token decimals, and freshness."""
-    if not _e4a_is_active(order, config):
+    if not adaptive and not _e4a_is_active(order, config):
         return
 
     is_live = config.EXECUTION_MODE == "live"
@@ -295,12 +296,13 @@ async def _validate_e4a_quote_receipt(
     quote_received_at: datetime,
     client: httpx.AsyncClient,
     now_dt: Optional[datetime] = None,
+    adaptive: bool = False,
 ) -> None:
     """Checkpoint 1: Validate out_amount > 0, quote timing/expiry, slippage, priceImpact, and drift."""
     if out_amount <= 0:
         raise E4AValidationError(f"BLOCKED: NONPOSITIVE_OUT_AMOUNT ({out_amount})")
 
-    if not _e4a_is_active(order, config):
+    if not adaptive and not _e4a_is_active(order, config):
         return
 
     is_live = config.EXECUTION_MODE == "live"
@@ -313,7 +315,7 @@ async def _validate_e4a_quote_receipt(
     if config.MAX_ACCEPTED_SLIPPAGE_BPS is not None:
         raw_slip = order_resp.get("slippageBps")
         if raw_slip is None:
-            if is_live:
+            if is_live or adaptive:
                 raise E4AValidationError("BLOCKED: MISSING_RESPONSE_SLIPPAGE_BPS")
         else:
             slip_bps = _parse_strict_int(raw_slip, "RESPONSE_SLIPPAGE_BPS", min_value=0)
@@ -462,6 +464,7 @@ async def _validate_e4e_pre_execution_safety(
     db: AgentDatabase,
     client: httpx.AsyncClient,
     now_dt: Optional[datetime] = None,
+    adaptive: bool = False,
 ) -> None:
     """Phase E4E: Pre-execution BUY safety freshness boundary (outside db._lock)."""
     ttl = config.PRE_EXECUTION_SAFETY_TTL_SECONDS
@@ -476,7 +479,7 @@ async def _validate_e4e_pre_execution_safety(
         ref_now = ref_now.replace(tzinfo=timezone.utc)
 
     # Read watchlist entry under db._lock (released before any network request)
-    w_row = db.get_watchlist_entry(order.mint)
+    w_row = None if adaptive else db.get_watchlist_entry(order.mint)
     if is_breakout:
         if w_row is None:
             raise E4AValidationError("BLOCKED: MISSING_WATCHLIST_ROW_AT_SAFETY")
@@ -540,7 +543,11 @@ async def _validate_e4e_pre_execution_safety(
     # 2. Full check_token_safety (RugCheck summary + Jupiter Shield) when persisted report is stale/missing
     if not persisted_fresh:
         report = await check_token_safety(order.mint, config, client)
-        if not report.passed:
+        if adaptive:
+            confirmed_unsafe.extend(r for r in report.reasons if "unavailable/failed" not in r.lower())
+            if not report.passed and not confirmed_unsafe:
+                raise E4AValidationError("BLOCKED: PRE_EXECUTION_SAFETY_UNAVAILABLE")
+        elif not report.passed:
             for r in report.reasons:
                 if "unavailable/failed" in r.lower():
                     if not confirmed_unsafe:
@@ -552,7 +559,8 @@ async def _validate_e4e_pre_execution_safety(
 
     if confirmed_unsafe:
         reason_str = "; ".join(confirmed_unsafe)
-        db.remove_from_watchlist(order.mint)
+        if not adaptive:
+            db.remove_from_watchlist(order.mint)
         db.set_cooldown_minutes(
             order.mint,
             minutes=config.SAFETY_REJECT_COOLDOWN_MINUTES,
@@ -673,6 +681,8 @@ async def executor_node(
         }
 
     order = PendingOrder.model_validate(raw_order)
+    if order.strategy.strip().upper() == "ADAPTIVE_PAPER":
+        raise ValueError("Adaptive paper orders must use the typed offline executor")
     side_up = order.side.upper()
     is_buy = side_up == "BUY"
     is_partial_sell = side_up == "PARTIAL_SELL"
