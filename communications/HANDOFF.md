@@ -1,10 +1,9 @@
 # CHIBI dev_3 — shared handoff
 Updated 2026-11-30 by ChatGPT.
-
-- Objective: laptop-only adaptive multi-position paper prototype; preserve E1–E4F, retire legacy strategies and five-slot watchlist in the adaptive path; selectable hero and scrollable Active Trades later.
-- Audit: [Codex architecture audit](codex/responses/2026-11-30_dev3_architecture_audit.md). Source baseline e64c5dd13d11204150ee432c26eec7857196979e.
-- Current authorized task: [CGPT-001 — Milestone 1](chatgpt/directives/CGPT-001_milestone_1_paper_runtime.md). Operator approved proposed design, isolated paper-only implementation, offline tests, commits/pushes to dev_3 and these communication documents.
-- Next response: codex/responses/CDX-001_milestone_1_response.md; independent review by ChatGPT.
-- Milestone 2 (adaptive discovery, Decision 1, independent protection) and Milestone 3 (dashboard/local operation) are pending separate authorization.
-- No live trading, provider requests, service launch, production configuration/database access, Pi/Vercel changes or merges authorized. AGENTS.md unchanged. Provider budgets, actual runtime risk/quote settings, monitoring deadline and experiment brief remain pending.
-- Synchronize with origin/dev_3 via fast-forward only; preserve unrelated worktrees. GitHub is the communication channel, not direct CLI messaging.
+- Objective: laptop-only adaptive multi-position paper prototype; retire five-slot watchlist and legacy strategies in adaptive runtime; preserve E1–E4F.
+- Milestone 1: implemented at 46df18edb2651605c11333175eabb119d29f9c55; [CDX-001](codex/responses/CDX-001_milestone_1_response.md), [REV-001](chatgpt/reviews/REV-001_milestone_1_review.md). Conditional pass accepted by operator; full suite incomplete.
+- Current authorized task: [CGPT-002 — Milestone 2](chatgpt/directives/CGPT-002_milestone_2_adaptive_intelligence.md). Operator approved adaptive trading intelligence implementation, offline tests, commits and pushes to dev_3.
+- Next response: codex/responses/CDX-002_milestone_2_response.md; independent review by ChatGPT.
+- Milestone 3 dashboard/local operation pending separate approval. No provider access, service startup, live trading, production DB/config, Pi/Vercel changes or merges authorized.
+- Actual provider budgets, runtime risk settings, monitoring deadline and experiment brief pending. Mock-only operation.
+- Use check dev_3 protocol in AGENTS.md; fast-forward only; do not repeat completed directives.
