@@ -252,9 +252,12 @@ class ActualProviderCredentials:
 
     def __post_init__(self):
         if self.jupiter == self.gemini or not all(
-            type(key) is str and re.fullmatch(r"[A-Za-z0-9_-]{16,256}", key)
+            type(key) is str and re.fullmatch(pattern, key)
             and not key.lower().startswith("fixture-")
-            for key in (self.jupiter, self.gemini)
+            for key, pattern in (
+                (self.jupiter, r"[A-Za-z0-9_-]{16,256}"),
+                (self.gemini, r"(?:[A-Za-z0-9_-]{16,256}|AQ\.[A-Za-z0-9_-]{13,253})"),
+            )
         ):
             raise ValueError("DISTINCT_SCOPED_PROVIDER_CREDENTIALS_REQUIRED")
 

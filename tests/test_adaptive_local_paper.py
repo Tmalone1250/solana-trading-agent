@@ -87,7 +87,7 @@ def test_serve_loads_existing_dotenv_without_prompting(approved_local, monkeypat
     env_file = root / ".env"
     env_file.write_text(
         'export JUPITER_API_KEY="local-jupiter-test-value" # comment\n'
-        "GEMINI_API_KEY='local-gemini-test-value'\n"
+        "GEMINI_API_KEY='AQ.local-gemini-test-value'\n"
         "EXECUTION_MODE=live\nTRADE_SIZE_SOL=5\n",
         encoding="utf-8",
     )
@@ -95,14 +95,16 @@ def test_serve_loads_existing_dotenv_without_prompting(approved_local, monkeypat
     async def serve(current, credentials):
         assert current is plan
         assert credentials.jupiter == "local-jupiter-test-value"
-        assert credentials.gemini == "local-gemini-test-value"
+        assert credentials.gemini == "AQ.local-gemini-test-value"
         return SessionOutcome("COMPLETED", 3.0, 0, False, False)
 
     monkeypatch.setattr(local, "_serve", serve)
     assert local.main(["serve", "--env-file", str(env_file)]) == 0
 
 
-@pytest.mark.parametrize("value", ["", "your_placeholder_key", "invalid secret with spaces", "local-gemini-test-value"])
+@pytest.mark.parametrize("value", [
+    "", "your_placeholder_key", "invalid secret with spaces", "local-gemini-test-value", "AQ.invalid-jupiter-value",
+])
 def test_dotenv_rejects_invalid_credentials(approved_local, monkeypatch, value):
     root, _ = approved_local
     local._initialize(root)
