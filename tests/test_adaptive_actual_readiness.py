@@ -1,8 +1,8 @@
 import asyncio
 from contextlib import closing
 import ctypes
-from datetime import timedelta
-from uuid import uuid4
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
 import json
 import ssl
 
@@ -26,9 +26,41 @@ from tests.test_adaptive_contract_runtime import KEYS, contract_fixture, policy,
 from tests.test_adaptive_paper import MINT, POOL
 
 OFFLINE_CREDENTIALS = ActualProviderCredentials("offlineTestJupiterKey_0001", "offlineTestGeminiKey_0002")
+OPENING = datetime(2026, 12, 1, 17, 52, tzinfo=timezone.utc)
+START_BEFORE = datetime(2026, 12, 1, 17, 54, tzinfo=timezone.utc)
+STOP_AT = datetime(2026, 12, 1, 18, 10, 15, tzinfo=timezone.utc)
 
 
-def test_actual_activation_fails_before_configuration_credentials_storage_or_client(tmp_path, monkeypatch):
+def freeze_actual_gate(monkeypatch, instant):
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz):
+            assert tz is timezone.utc
+            return instant
+
+    monkeypatch.setattr(contracts, "datetime", FrozenDateTime)
+
+
+@pytest.mark.parametrize("instant", [OPENING, START_BEFORE, STOP_AT - timedelta(microseconds=1)])
+def test_actual_gate_pins_one_grant_and_allows_running_protection_until_stop(monkeypatch, instant):
+    freeze_actual_gate(monkeypatch, instant)
+    assert contracts._require_actual_activation() == contracts.ActualSessionGrant(
+        owner=UUID("64f94b8a-8b67-4180-a767-4c4b5c5d45f8"),
+        session_id=UUID("70aa0fed-bedb-4d58-9432-069df8da5a65"),
+        plan_digest="29aeaf5fc27c062e31de4efd8e5d239089ea7fb0e3bbfc428413099eee707a57",
+        profile_digest="0a2437130c775512305851bacf74b4120ee288865cc430bf00744f422c0b76dd",
+        session_db=(
+            "/home/tmalone1250/.chibi/sessions/70aa0fed-bedb-4d58-9432-069df8da5a65/"
+            "session.actual-paper.adaptive.duckdb"
+        ),
+        startup="new", start_before=START_BEFORE, stop_at=STOP_AT,
+    )
+
+
+@pytest.mark.parametrize("instant", [OPENING - timedelta(microseconds=1), STOP_AT])
+def test_actual_activation_fails_before_configuration_credentials_storage_or_client(tmp_path, monkeypatch, instant):
+    freeze_actual_gate(monkeypatch, instant)
+
     def unexpected(*args, **kwargs):
         pytest.fail("Activation must be denied before side effects")
 
@@ -39,14 +71,16 @@ def test_actual_activation_fails_before_configuration_credentials_storage_or_cli
         ActualPaperRuntime(None, None, credentials=None, safety_directory=None, owner=None, min_liquidity_usd=None)
     with pytest.raises(ActualActivationDenied):
         prepare_runtime(None, None)
-    with pytest.raises(SystemExit) as denied:
-        main(["--start", str(tmp_path / "never-read.actual-paper.json")])
-    assert denied.value.code == 2
+    for credential_args in (["--prompt-credentials"], ["--credentials-file", str(tmp_path / "never-read")]):
+        with pytest.raises(SystemExit) as denied:
+            main(["--start", str(tmp_path / "never-read.actual-paper.json"), "--session-mode", "new", *credential_args])
+        assert denied.value.code == 2
     assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio
-async def test_closed_actual_adapter_even_if_objects_are_allocated_without_constructor():
+async def test_closed_actual_adapter_even_if_objects_are_allocated_without_constructor(monkeypatch):
+    freeze_actual_gate(monkeypatch, OPENING - timedelta(microseconds=1))
     transport = object.__new__(ActualContractTransport)
     with pytest.raises(ActualActivationDenied):
         await transport.request(None, None, "order", params={})

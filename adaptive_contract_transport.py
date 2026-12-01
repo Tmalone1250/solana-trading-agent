@@ -221,8 +221,26 @@ class ActualSessionGrant:
 
 
 def _require_actual_activation() -> ActualSessionGrant:
-    # No flag, injected capability, environment setting or credential unlocks this build.
-    raise ActualActivationDenied("ACTUAL_PAPER_ACTIVATION_DISABLED")
+    from datetime import timedelta, timezone
+
+    grant = ActualSessionGrant(
+        owner=UUID("64f94b8a-8b67-4180-a767-4c4b5c5d45f8"),
+        session_id=UUID("70aa0fed-bedb-4d58-9432-069df8da5a65"),
+        plan_digest="29aeaf5fc27c062e31de4efd8e5d239089ea7fb0e3bbfc428413099eee707a57",
+        profile_digest="0a2437130c775512305851bacf74b4120ee288865cc430bf00744f422c0b76dd",
+        session_db=(
+            "/home/tmalone1250/.chibi/sessions/70aa0fed-bedb-4d58-9432-069df8da5a65/"
+            "session.actual-paper.adaptive.duckdb"
+        ),
+        startup="new",
+        start_before=datetime(2026, 12, 1, 17, 54, tzinfo=timezone.utc),
+        stop_at=datetime(2026, 12, 1, 18, 10, 15, tzinfo=timezone.utc),
+    )
+    opening = grant.start_before - timedelta(seconds=120)
+    if not opening <= datetime.now(timezone.utc) < grant.stop_at:
+        raise ActualActivationDenied("ACTUAL_PAPER_ACTIVATION_DISABLED")
+    # Startup callers check start_before. In-flight protection retains stop_at.
+    return grant
 
 
 def _remaining_window(budget, clock, protection, grant):
