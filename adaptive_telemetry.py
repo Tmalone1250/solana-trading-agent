@@ -4,13 +4,19 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Response
-from pydantic import AwareDatetime, BaseModel, ConfigDict, FiniteFloat
+from pydantic import AwareDatetime, BaseModel, ConfigDict, FiniteFloat, model_serializer
 from uvicorn import Config
 
 HOST = "127.0.0.1"
 PORT = 8002
 PATH = "/api/adaptive/telemetry"
 Freshness = Literal["current", "stale", "unavailable"]
+DataMode = Literal["mock", "offline_contract_fixture", "actual_market_paper"]
+_PROVENANCE = {
+    "mock": ("synthetic_fixture", "UNQUALIFIED"),
+    "offline_contract_fixture": ("offline_real_contract_fixture", "ACTIVATION_DISABLED"),
+    "actual_market_paper": ("actual_market_paper", "AUTHORIZED"),
+}
 
 
 class SnapshotSource(Protocol):
@@ -74,7 +80,7 @@ class ReadOnlyModel(BaseModel):
 
 
 class BudgetUse(ReadOnlyModel):
-    provider: Literal["jupiter", "dexscreener", "rugcheck", "gecko", "gemini"]
+    provider: Literal["jupiter", "dexscreener", "rugcheck", "gecko", "gemini", "rpc"]
     lane: Literal["ordinary", "reserved"]
     used: int
     remaining: int
@@ -100,7 +106,7 @@ class CandidateEventView(ReadOnlyModel):
     version: int | None
     evidence_at: AwareDatetime | None
     evidence_status: Freshness
-    evidence_source: Literal["synthetic_request"] | None
+    evidence_source: Literal["synthetic_request", "offline_real_contract_fixture", "actual_market_paper"] | None
     reason: str | None
 
 
@@ -115,9 +121,26 @@ class SettledCandidateQuote(ReadOnlyModel):
     extra_cost_50_bps_lamports: int
 
 
+class EntrySafetyView(ReadOnlyModel):
+    mint: str
+    status: Literal["UNKNOWN", "UNAVAILABLE", "UNSAFE", "VALID_BOUNDED"]
+    reason: str
+    persistent_veto: bool
+    freshness: Freshness
+    estimated_slot_age_seconds: FiniteFloat | None
+    account_observation_age_seconds: FiniteFloat | None
+    market_observation_age_seconds: FiniteFloat | None
+    token_supplemental_status: Literal["UNKNOWN", "VALID_BOUNDED"]
+    historical_supplemental_status: Literal["UNKNOWN", "UNAVAILABLE", "VALID_BOUNDED"]
+    upstream_market_age_seconds: None
+    true_chain_state_age_seconds: None
+
+
 class CandidateSessionView(ReadOnlyModel):
-    provenance: Literal["synthetic_fixture"] = "synthetic_fixture"
-    real_provider_status: Literal["UNQUALIFIED"] = "UNQUALIFIED"
+    provenance: Literal["synthetic_fixture", "offline_real_contract_fixture", "actual_market_paper"] = "synthetic_fixture"
+    real_provider_status: Literal["UNQUALIFIED", "ACTIVATION_DISABLED", "AUTHORIZED"] = "UNQUALIFIED"
+    clock_status: Literal["unavailable", "injected_fixture", "linux_kernel_reported"] | None = None
+    safety: EntrySafetyView | None = None
     status: Literal["READY", "RUNNING", "COMPLETED", "CANCELLED", "FAILED"]
     recovered_exit_only: bool
     configured_positions: int
@@ -133,9 +156,18 @@ class CandidateSessionView(ReadOnlyModel):
     latest_settlement: SettledCandidateQuote | None
 
 
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        result = handler(self)
+        if self.provenance == "synthetic_fixture":
+            result.pop("clock_status", None)
+            result.pop("safety", None)
+        return result
+
+
 class AdaptiveTelemetry(BaseModel):
     execution_mode: Literal["paper"] = "paper"
-    data_mode: Literal["mock"] = "mock"
+    data_mode: DataMode = "mock"
     cash_sol: FiniteFloat
     nominal_exposure_sol: FiniteFloat
     open_count: int
@@ -152,6 +184,17 @@ class AdaptiveTelemetry(BaseModel):
 
 
 def build_telemetry(snapshot: dict) -> AdaptiveTelemetry:
+    return _build_telemetry(snapshot, "mock")
+
+
+def _build_telemetry(snapshot: dict, mode: DataMode) -> AdaptiveTelemetry:
+    session = snapshot.get("candidate_session")
+    if session is not None:
+        session = CandidateSessionView.model_validate(session)
+        if (session.provenance, session.real_provider_status) != _PROVENANCE[mode]:
+            raise ValueError("TELEMETRY_PROVENANCE_MISMATCH")
+    elif mode != "mock":
+        raise ValueError("EVIDENCE_SESSION_REQUIRED")
     positions = []
     for row in snapshot["positions"]:
         quote = (row.get("quote") or {}) if row["quote_status"] == "current" else {}
@@ -169,6 +212,7 @@ def build_telemetry(snapshot: dict) -> AdaptiveTelemetry:
     complete = len(covered) == len(positions)
     cash = snapshot["cash_sol"]
     return AdaptiveTelemetry(
+        data_mode=mode,
         cash_sol=cash,
         nominal_exposure_sol=sum(p.remaining_cost_basis_sol for p in positions),
         open_count=len(positions),
@@ -181,7 +225,7 @@ def build_telemetry(snapshot: dict) -> AdaptiveTelemetry:
         net_unrealized_sol=sum(p.net_unrealized_sol for p in covered) if complete else None,
         positions=positions,
         closed_trades=snapshot["closed_trades"],
-        candidate_session=snapshot.get("candidate_session"),
+        candidate_session=session,
     )
 
 
@@ -192,7 +236,14 @@ def create_adaptive_telemetry_app(source: SnapshotSource | None = None) -> FastA
     async def telemetry(response: Response) -> AdaptiveTelemetry:
         if source is not None:
             try:
-                payload = build_telemetry(source.snapshot())
+                from adaptive_candidate_session import EvidenceCandidateSession
+
+                if type(source) is EvidenceCandidateSession:
+                    mode = EvidenceCandidateSession.data_mode(source)
+                    snapshot = EvidenceCandidateSession.snapshot(source)
+                else:
+                    mode, snapshot = "mock", source.snapshot()
+                payload = _build_telemetry(snapshot, mode)
             except Exception:
                 pass
             else:

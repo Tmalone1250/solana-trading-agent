@@ -11,15 +11,8 @@ from decimal import Decimal
 from adaptive_candidate_protection import SyntheticCandidateProtection
 
 
-class SyntheticCandidateSession:
-    """Own an injected synthetic runtime. No listener or network transport is started."""
-
-    def __init__(self, runtime, runner=None):
-        if not runtime._candidate or runtime._evidence_safety is not None or (
-            (runner is None and not runtime._recovered_candidate)
-            or (runner is not None and (runtime._recovered_candidate or runner.runtime is not runtime))
-        ):
-            raise ValueError("Explicit synthetic candidate runtime ownership required")
+class _CandidateSession:
+    def __init__(self, runtime, runner):
         self._runtime = runtime
         self._runner = runner
         self._protection = (
@@ -167,4 +160,99 @@ class SyntheticCandidateSession:
             )},
             "side": side, "extra_cost_10_bps_lamports": sensitivity["10"],
             "extra_cost_50_bps_lamports": sensitivity["50"],
+        }
+
+
+class SyntheticCandidateSession(_CandidateSession):
+    """Own an injected synthetic runtime. No listener or network transport is started."""
+
+    def __init__(self, runtime, runner=None):
+        if not runtime._candidate or runtime._evidence_safety is not None or (
+            (runner is None and not runtime._recovered_candidate)
+            or (runner is not None and (runtime._recovered_candidate or runner.runtime is not runtime))
+        ):
+            raise ValueError("Explicit synthetic candidate runtime ownership required")
+        super().__init__(runtime, runner)
+
+
+class EvidenceCandidateSession(_CandidateSession):
+    """Read-only projection of one owned evidence runner on its event loop."""
+
+    def __init__(self, runtime, runner):
+        from adaptive_candidate_runner import EvidenceCandidateRunner
+        from adaptive_paper import ActualPaperRuntime, EvidencePaperRuntime
+
+        if (
+            type(runtime) not in (EvidencePaperRuntime, ActualPaperRuntime)
+            or type(runner) is not EvidenceCandidateRunner or runner.runtime is not runtime
+            or runtime._data_mode() == "mock"
+        ):
+            raise ValueError("Owned evidence runner required")
+        super().__init__(runtime, runner)
+
+    def data_mode(self):
+        from adaptive_paper import ActualPaperRuntime, EvidencePaperRuntime
+
+        runtime = self._runtime
+        if type(runtime) is ActualPaperRuntime:
+            return ActualPaperRuntime._data_mode(runtime)
+        if type(runtime) is EvidencePaperRuntime:
+            return EvidencePaperRuntime._data_mode(runtime)
+        raise ValueError("OWNED_EVIDENCE_SOURCE_REQUIRED")
+
+    def snapshot(self):
+        runtime = self._runtime
+        with runtime._db._lock:
+            payload = super().snapshot()
+            session = payload["candidate_session"]
+            mode = EvidenceCandidateSession.data_mode(self)
+            actual = mode == "actual_market_paper"
+            session["provenance"] = "actual_market_paper" if actual else "offline_real_contract_fixture"
+            session["real_provider_status"] = "AUTHORIZED" if actual else "ACTIVATION_DISABLED"
+            for event in session["events"]:
+                if event["evidence_source"]:
+                    event["evidence_source"] = session["provenance"]
+            guard = runtime._evidence_safety
+            verified = guard._last_clock is not None and not guard._clock_failed
+            session["clock_status"] = (
+                "unavailable" if session["budget"]["phase"] == "CLOCK_UNAVAILABLE" or not verified
+                else "linux_kernel_reported" if actual else "injected_fixture"
+            )
+            session["safety"] = self._safety_view(verified and session["clock_status"] != "unavailable")
+            return payload
+
+    def _safety_view(self, verified):
+        result = self._runtime._last_safety
+        if result is None:
+            return None
+        mint, status, reason, evidence = result
+        now = self._runtime._clock() if verified and evidence is not None else None
+        tick = self._runtime._monotonic() if now is not None else None
+
+        def age(observed):
+            if now is None:
+                return None
+            seconds = (now - observed).total_seconds()
+            return seconds if seconds >= 0 else None
+
+        slot_age = age(evidence.mint.block_time) if evidence else None
+        account_age = tick - evidence.mint.account_started.monotonic if tick is not None else None
+        market_age = age(evidence.market.observed_at) if evidence else None
+        current_ages = (
+            slot_age is not None and account_age is not None and account_age >= 0 and market_age is not None
+        )
+        return {
+            "mint": mint, "status": status, "reason": reason, "persistent_veto": status == "UNSAFE",
+            "freshness": (
+                "unavailable" if not current_ages else
+                "current" if slot_age <= 45 and account_age <= 60 and market_age <= 15 else "stale"
+            ),
+            "estimated_slot_age_seconds": slot_age,
+            "account_observation_age_seconds": account_age if account_age is not None and account_age >= 0 else None,
+            "market_observation_age_seconds": market_age,
+            "token_supplemental_status": (
+                "VALID_BOUNDED" if evidence and evidence.token.is_sus is False else "UNKNOWN"
+            ),
+            "historical_supplemental_status": evidence.historical if evidence else "UNKNOWN",
+            "upstream_market_age_seconds": None, "true_chain_state_age_seconds": None,
         }

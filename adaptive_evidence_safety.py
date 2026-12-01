@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from adaptive_adverse_store import CLUSTER, PROVENANCE, SCHEMA, SafetyStoreRejected
+from adaptive_adverse_store import CLUSTER, SCHEMA, SafetyStoreRejected
 from adaptive_budget import AttemptDenied, EVIDENCE_PROFILE
-from adaptive_mint_evidence import ClockEvidence, MintEvidenceRejected, PairedMintEvidence, collect_mint_fixture
+from adaptive_mint_evidence import ClockEvidence, MintEvidenceRejected, PairedMintEvidence, collect_mint_fixture, mint_provenance
 from adaptive_quote import CandidateQuoteRejected
 from adaptive_quote_transport import PinnedMarket, TokenV2Evidence, fetch_pinned_market, fetch_token_v2_search
 from config import SOL_MINT
@@ -47,7 +47,7 @@ class EntrySafetyEvidence:
             "status": "VALID_BOUNDED",
             "reason": "MANDATORY_FIXTURE_EVIDENCE_VALID",
             "profile": self.profile, "schema": self.schema,
-            "provenance": PROVENANCE, "cluster": CLUSTER,
+            "provenance": mint_provenance(self.profile), "cluster": CLUSTER,
             "session_id": str(self.session_id), "owner": str(self.owner),
             "collection_id": str(self.ticket),
             "mint": self.token.mint, "decimals": self.token.decimals,
@@ -68,7 +68,9 @@ class EntrySafetyEvidence:
             "account_request_started_monotonic": self.mint.account_started.monotonic,
             "paired_at": self.mint.paired_at.utc.isoformat(),
             "paired_monotonic": self.mint.paired_at.monotonic,
-            "clock_synchronization": "injected_offline_fixture",
+            "clock_synchronization": (
+                "injected_offline_fixture" if self.profile == EVIDENCE_PROFILE else "linux_adjtimex"
+            ),
             "rpc_origin": self.mint.origin, "context_slot": self.mint.slot,
             "context_slot_floor_requested": self.slot_floor,
             "estimated_block_time": self.mint.block_time.isoformat(),
@@ -112,11 +114,11 @@ def _historical_fixture(value, mint, now):
 class EvidenceSafety:
     """Collection and checks share the runtime's session lock and identity."""
 
-    def __init__(self, runtime, store, owner, synchronized, min_liquidity, historical_source):
+    def __init__(self, runtime, store, owner, sample_clock, min_liquidity, historical_source):
         self._runtime = runtime
         self._store = store
         self._owner = owner
-        self._synchronized = synchronized
+        self._sample_clock = sample_clock
         self._min_liquidity = min_liquidity
         self._historical_source = historical_source
         self._last_clock = None
@@ -128,7 +130,7 @@ class EvidenceSafety:
             if self._clock_failed:
                 raise MintEvidenceRejected("CLOCK_EVIDENCE_INVALIDATED")
             try:
-                current = ClockEvidence(runtime._clock(), runtime._monotonic(), self._synchronized())
+                current = self._sample_clock()
                 current.validate()
                 if self._last_clock is not None:
                     current.elapsed_from(self._last_clock)
@@ -220,7 +222,7 @@ class EvidenceSafety:
             )
             if type(paired) is not PairedMintEvidence:
                 raise MintEvidenceRejected("MINT_RECEIPT_TYPE_INVALID")
-            paired.assert_current(mint=mint, decimals=token.decimals, clock=self.clock())
+            paired.assert_current(mint=mint, decimals=token.decimals, clock=self.clock(), profile=limits.profile)
             accepted_slot = paired.slot
             market_started = self.clock()
             market = await fetch_pinned_market(
@@ -241,7 +243,7 @@ class EvidenceSafety:
             raise self._deny(exc) from None
         return EntrySafetyEvidence(
             limits.session_id, self._owner, ticket, market_id, token_id, token,
-            token_started, market, market_started, paired, floor, historical,
+            token_started, market, market_started, paired, floor, historical, profile=limits.profile,
         )
 
     def _record(self, ticket, mint, reason, observed, evidence_id):
@@ -262,7 +264,7 @@ class EvidenceSafety:
         """Validate the exact owned observation before assessment, approval and settlement."""
         try:
             if type(evidence) is not EntrySafetyEvidence or (
-                evidence.profile != EVIDENCE_PROFILE or evidence.schema != SCHEMA
+                evidence.profile != self._runtime._candidate_budget.profile or evidence.schema != SCHEMA
                 or evidence.session_id != self._runtime._candidate_budget.session_id or evidence.owner != self._owner
                 or type(evidence.token) is not TokenV2Evidence or type(evidence.market) is not PinnedMarket
                 or evidence.token.mint != evidence.market.mint
@@ -290,7 +292,9 @@ class EvidenceSafety:
                 or not 0 <= (now.utc - evidence.market.observed_at).total_seconds() <= 15
             ):
                 raise MintEvidenceRejected("EVIDENCE_APPROVAL_OR_MARK_STALE")
-            evidence.mint.assert_current(mint=evidence.token.mint, decimals=evidence.token.decimals, clock=now)
+            evidence.mint.assert_current(
+                mint=evidence.token.mint, decimals=evidence.token.decimals, clock=now, profile=evidence.profile,
+            )
             return now
         except (SafetyStoreRejected, MintEvidenceRejected) as exc:
             if isinstance(exc, MintEvidenceRejected) and str(exc) == "CLOCK_DISCONTINUITY":

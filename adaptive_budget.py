@@ -14,6 +14,8 @@ EVIDENCE_ORDINARY = {"jupiter": 13, "dexscreener": 12, "gecko": 5, "gemini": 5, 
 EVIDENCE_ROLLING = {**ROLLING, "rpc": 2}
 EVIDENCE_ROLLING.pop("rugcheck")
 EVIDENCE_PROFILE = "evidence-paper-fixture-205-v1"
+ACTUAL_PROFILE = "actual-market-paper-205-v1"
+EVIDENCE_BUDGETS = (EVIDENCE_PROFILE, ACTUAL_PROFILE)
 SYNTHETIC_PROFILE = "synthetic-205-v1"
 CADENCE = {"jupiter": 15, "dexscreener": 10}
 
@@ -26,13 +28,13 @@ class CandidateBudget:
     """Single offline session with atomic rolling and session attempt limits."""
 
     def __init__(self, clock, *, wall_clock=None, connection=None, lock=None, resume=False, profile=SYNTHETIC_PROFILE):
-        if profile not in (SYNTHETIC_PROFILE, EVIDENCE_PROFILE):
+        if profile not in (SYNTHETIC_PROFILE, *EVIDENCE_BUDGETS):
             raise AttemptDenied("UNKNOWN_BUDGET_PROFILE")
-        if profile == EVIDENCE_PROFILE and (connection is None or wall_clock is None):
+        if profile in EVIDENCE_BUDGETS and (connection is None or wall_clock is None):
             raise AttemptDenied("EVIDENCE_BUDGET_REQUIRES_JOURNAL")
         self._profile = profile
-        self._ordinary = EVIDENCE_ORDINARY if profile == EVIDENCE_PROFILE else ORDINARY
-        self._rolling = EVIDENCE_ROLLING if profile == EVIDENCE_PROFILE else ROLLING
+        self._ordinary = EVIDENCE_ORDINARY if profile in EVIDENCE_BUDGETS else ORDINARY
+        self._rolling = EVIDENCE_ROLLING if profile in EVIDENCE_BUDGETS else ROLLING
         self._clock = clock
         self._started = clock()
         if not isfinite(self._started):
@@ -312,7 +314,7 @@ class CandidateBudget:
         if len(self._window) >= 19 or sum(self._counts.values()) >= 205:
             raise AttemptDenied("GLOBAL_ATTEMPT_LIMIT")
         if (
-            self._profile == EVIDENCE_PROFILE and not protection
+            self._profile in EVIDENCE_BUDGETS and not protection
             and sum(not lane for _, _, lane in self._window) >= 9
         ):
             raise AttemptDenied("ORDINARY_ROLLING_LIMIT")

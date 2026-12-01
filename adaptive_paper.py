@@ -24,10 +24,13 @@ from pydantic import (
 )
 
 from adaptive_adverse_store import SCHEMA as EVIDENCE_SAFETY_SCHEMA, AdverseStore
-from adaptive_budget import EVIDENCE_PROFILE, SYNTHETIC_PROFILE, AttemptDenied, CandidateBudget
-from adaptive_contract_transport import FixtureContractTransport
-from adaptive_evidence_safety import EntrySafetyEvidence, EvidenceSafety
-from adaptive_mint_evidence import ClockEvidence
+from adaptive_budget import ACTUAL_PROFILE, EVIDENCE_PROFILE, SYNTHETIC_PROFILE, AttemptDenied, CandidateBudget
+from adaptive_contract_transport import (
+    ActualContractTransport, FixtureContractTransport, _require_actual_activation,
+)
+from adaptive_evidence_safety import EntrySafetyEvidence, EvidenceSafety, EvidenceSafetyRejected
+from adaptive_linux_clock import LinuxPaperClock
+from adaptive_mint_evidence import ClockEvidence, mint_provenance
 from adaptive_candidate_settlement import (
     NETWORK_FEE_SOL, BoundCandidateQuote, SettlementIdentity, SyntheticSafety, check_entry_quote,
 )
@@ -415,6 +418,9 @@ class AdaptivePaperRuntime:
         open_fills = {}
         trade_evidence = Counter()
         cash_atoms = round(self.profile.starting_sol * LAMPORTS_PER_SOL)
+        quote_source = (
+            "ACTUAL_METIS_PAPER_ORDER" if self._budget_profile == ACTUAL_PROFILE else "SYNTHETIC_METIS_ORDER"
+        )
         fee_atoms = round(self._network_fee * LAMPORTS_PER_SOL)
         for order_id, mint, side, raw in conn.execute(
             "SELECT order_id, mint, side, quote FROM adaptive_fills ORDER BY rowid LIMIT 206"
@@ -426,7 +432,7 @@ class AdaptivePaperRuntime:
             qty, out = fill["input_atomic"], fill["simulated_output"]
             pool, dex, decimals = (fill[key] for key in ("observation_pool", "observation_dex", "decimals"))
             if (
-                side not in ("BUY", "SELL") or fill["source"] != "SYNTHETIC_METIS_ORDER"
+                side not in ("BUY", "SELL") or fill["source"] != quote_source
                 or (fill["order_id"], fill["side"]) != (order_id, side)
                 or str(UUID(order_id)) != order_id or str(UUID(lifecycle)) != lifecycle
                 or not is_valid_pool_address(mint) or not is_valid_pool_address(pool, mint=mint)
@@ -1023,9 +1029,12 @@ class AdaptivePaperRuntime:
                 safety_record = safety.model_dump(mode="json")
             quote_evidence = candidate.evidence(safety_record, pnl_delta)
             if self._evidence_safety is not None:
-                quote_evidence["runtime_profile"] = EVIDENCE_PROFILE
+                quote_evidence["runtime_profile"] = self._budget_profile
             if self._contract_fixture is not None:
-                quote_evidence["transport_provenance"] = "fixed_endpoint_offline_fixture"
+                actual = self._data_mode() == "actual_market_paper"
+                quote_evidence["transport_provenance"] = "restricted_https" if actual else "fixed_endpoint_offline_fixture"
+                if actual:
+                    quote_evidence["source"] = "ACTUAL_METIS_PAPER_ORDER"
             impact = str(candidate.quote.impact_pct)
         else:
             quote_evidence = {
@@ -1104,18 +1113,19 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
         minimum = Decimal(str(min_liquidity_usd))
         if not minimum.is_finite() or minimum <= 0:
             raise ValueError("Expected a positive finite liquidity minimum")
-        self._ownership = (EVIDENCE_SAFETY_SCHEMA, EVIDENCE_PROFILE, str(safety_directory), str(owner), str(minimum))
+        self._ownership = (EVIDENCE_SAFETY_SCHEMA, self._budget_profile, str(safety_directory), str(owner), str(minimum))
         self._liquidity_minimum = minimum
         self._pending_assessments: dict[str, _PendingAssessment] = {}
         self._assessment_version = 0
+        self._last_safety = None
         if fixture_keys is not None:
             self._contract_fixture = FixtureContractTransport(handler, fixture_keys)
             self._ownership += ("fixed-endpoint-fixture-v1",)
         self._safety_store = None
         if not resume:
-            self._safety_store = AdverseStore(safety_directory, owner)
+            self._safety_store = AdverseStore(safety_directory, owner, profile=self._budget_profile)
         self._evidence_safety = EvidenceSafety(
-            self, self._safety_store, owner, clock_synchronized, minimum, historical_fixture,
+            self, self._safety_store, owner, self._clock_sampler(clock_synchronized), minimum, historical_fixture,
         )
         try:
             super().__init__(
@@ -1126,6 +1136,12 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
             if self._safety_store is not None:
                 self._safety_store.close()
             raise
+
+    def _clock_sampler(self, synchronized):
+        return lambda: ClockEvidence(self._clock(), self._monotonic(), synchronized())
+
+    def _data_mode(self):
+        return "offline_contract_fixture" if type(self._contract_fixture) is FixtureContractTransport else "mock"
 
     def _check_runtime_profile(self):
         profile = self.profile
@@ -1153,11 +1169,17 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
         with self._db._lock:
             self._candidate_loss_check()
             self._require_candidate_entry_reserve()
-        evidence = await self._evidence_safety.collect(mint=mint, pool=pool, dex=dex)
+        try:
+            evidence = await self._evidence_safety.collect(mint=mint, pool=pool, dex=dex)
+            with self._db._lock:
+                self._evidence_safety.finish(evidence)
+                self._evidence_safety.check_current(evidence)
+        except EvidenceSafetyRejected as exc:
+            self._last_safety = (mint, exc.status, exc.reason, None)
+            raise
         with self._db._lock:
-            self._evidence_safety.finish(evidence)
+            self._last_safety = (mint, "VALID_BOUNDED", "MANDATORY_EVIDENCE_VALID", evidence)
             self._require_candidate_entry_reserve()
-            self._evidence_safety.check_current(evidence)
             version = max(self._assessment_version, self._evidence_versions.get(mint, 0)) + 1
             self._assessment_version = version
             pending = _PendingAssessment(version, evidence)
@@ -1167,7 +1189,7 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
     @staticmethod
     def _assessment_context(pending):
         evidence = pending.evidence
-        context = candidate_observation(evidence.token, evidence.market, "offline_real_contract_fixture")
+        context = candidate_observation(evidence.token, evidence.market, mint_provenance(evidence.profile))
         context.update({
             "version": pending.version, "collection_id": str(evidence.ticket),
             "context_slot": evidence.mint.slot, "estimated_slot_time": evidence.mint.block_time.isoformat(),
@@ -1246,3 +1268,32 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
             return self._approve_assessment(mint, ticket, version)
         finally:
             self._discard_assessment(mint, ticket)
+
+
+class ActualPaperRuntime(EvidencePaperRuntime):
+    """Prepared composition for subsequent authorization. It cannot be constructed in this build."""
+
+    _budget_profile = ACTUAL_PROFILE
+
+    def __init__(self, config_path, db_path, *, credentials, safety_directory, owner, min_liquidity_usd, resume=False):
+        _require_actual_activation()
+        self._kernel_clock = LinuxPaperClock()
+        self._contract_fixture = ActualContractTransport(credentials)
+
+        async def unavailable(_):
+            raise AdaptiveRejected("MOCK_TRANSPORT_DISABLED_FOR_ACTUAL_PAPER")
+
+        super().__init__(
+            config_path, db_path, handler=unavailable, clock=self._kernel_clock.utc,
+            monotonic_clock=self._kernel_clock.monotonic, clock_synchronized=self._kernel_clock.evidence,
+            safety_directory=safety_directory, owner=owner, min_liquidity_usd=min_liquidity_usd, resume=resume,
+        )
+
+    def _clock_sampler(self, _):
+        return self._kernel_clock.evidence
+
+    def _data_mode(self):
+        _require_actual_activation()
+        if type(self._contract_fixture) is not ActualContractTransport or type(self._kernel_clock) is not LinuxPaperClock:
+            raise AdaptiveRejected("ACTUAL_SOURCE_OWNERSHIP_INVALID")
+        return "actual_market_paper"

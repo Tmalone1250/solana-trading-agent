@@ -11,7 +11,7 @@ import sqlite3
 import stat
 from uuid import UUID, uuid4
 
-from adaptive_budget import EVIDENCE_PROFILE
+from adaptive_budget import EVIDENCE_BUDGETS, EVIDENCE_PROFILE
 from adaptive_mint_evidence import ORIGIN
 from state import is_valid_pool_address
 
@@ -58,9 +58,10 @@ class AdverseStore:
     """
 
     @classmethod
-    def provision(cls, directory: Path):
+    def provision(cls, directory: Path, *, profile=EVIDENCE_PROFILE):
         owner = uuid4()
         cls._validate_location(directory, owner)
+        identity = cls._identity(owner, profile)
         directory.mkdir(mode=0o700, exist_ok=False)
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -71,7 +72,7 @@ class AdverseStore:
                 conn.execute("BEGIN IMMEDIATE")
                 for schema in _TABLES:
                     conn.execute(schema)
-                state = (*cls._identity(owner), "0", None)
+                state = (*identity, "0", None)
                 conn.execute(
                     "INSERT INTO ownership VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (*state, cls._digest(state, [])),
@@ -95,8 +96,10 @@ class AdverseStore:
             raise SafetyStoreRejected("SAFETY_STORE_OWNERSHIP_INVALID")
 
     @staticmethod
-    def _identity(owner):
-        return str(owner), EVIDENCE_PROFILE, CLUSTER, SCHEMA, ORIGIN
+    def _identity(owner, profile):
+        if profile not in EVIDENCE_BUDGETS:
+            raise SafetyStoreRejected("SAFETY_STORE_PROFILE_INVALID")
+        return str(owner), profile, CLUSTER, SCHEMA, ORIGIN
 
     @staticmethod
     def _connect(path):
@@ -111,10 +114,10 @@ class AdverseStore:
             raise
         return conn
 
-    def __init__(self, directory: Path, owner: UUID):
+    def __init__(self, directory: Path, owner: UUID, *, profile=EVIDENCE_PROFILE):
         self._validate_location(directory, owner)
         self.path = directory / "safety.sqlite"
-        self._expected = self._identity(owner)
+        self._expected = self._identity(owner, profile)
         self._fd = self._conn = None
         try:
             self._fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

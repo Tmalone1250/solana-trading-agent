@@ -17,7 +17,7 @@ from adaptive_budget import AttemptDenied
 from adaptive_candidate_protection import SyntheticCandidateProtection
 from adaptive_candidate_settlement import SyntheticSafety
 from adaptive_evidence_safety import EvidenceSafetyRejected
-from adaptive_paper import AdaptiveBuy, AdaptiveRejected, EntryApproval, EvidencePaperRuntime
+from adaptive_paper import ActualPaperRuntime, AdaptiveBuy, AdaptiveRejected, EntryApproval, EvidencePaperRuntime
 from adaptive_quote import CandidateQuoteRejected
 from adaptive_quote_transport import (
     DiscoveryPool, candidate_observation, fetch_gecko_discovery, fetch_gemini_entry, fetch_pinned_market,
@@ -250,7 +250,7 @@ class EvidenceCandidateRunner(_CandidateRunner):
     """Autonomous lifecycle over the explicit network-disabled contract fixture capability."""
 
     def __init__(self, runtime: EvidencePaperRuntime, *, policy: RunnerPolicy):
-        if type(runtime) is not EvidencePaperRuntime or runtime._contract_fixture is None:
+        if type(runtime) not in (EvidencePaperRuntime, ActualPaperRuntime) or runtime._data_mode() == "mock":
             raise ValueError("An owned fixed-endpoint offline fixture runtime is required")
         if runtime._liquidity_minimum != Decimal(str(policy.min_liquidity_usd)):
             raise ValueError("Evidence runner and runtime liquidity minimum must match")

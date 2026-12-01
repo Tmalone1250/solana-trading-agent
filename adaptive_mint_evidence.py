@@ -14,14 +14,18 @@ from uuid import UUID, uuid4
 
 import httpx
 
-from adaptive_budget import EVIDENCE_PROFILE
+from adaptive_budget import ACTUAL_PROFILE, EVIDENCE_BUDGETS, EVIDENCE_PROFILE
 from adaptive_contract_transport import (
-    RPC_ORIGIN as ORIGIN, FixtureContractTransport, FixtureTransportRejected, retry_seconds as _retry_seconds,
+    RPC_ORIGIN as ORIGIN, FixtureTransportRejected, is_fixed_contract, retry_seconds as _retry_seconds,
 )
 from state import is_valid_pool_address
 
 LEGACY_SPL = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 MAX_BYTES = 2_000_000
+
+
+def mint_provenance(profile):
+    return "actual_market_paper" if profile == ACTUAL_PROFILE else "offline_real_contract_fixture"
 
 
 class MintEvidenceRejected(ValueError):
@@ -68,12 +72,12 @@ class PairedMintEvidence:
     cluster: str = "solana-mainnet"
     provenance: str = "offline_real_contract_fixture"
 
-    def assert_current(self, *, mint, decimals, clock):
+    def assert_current(self, *, mint, decimals, clock, profile=EVIDENCE_PROFILE):
         """Check the bound evidence again at each caller's decision boundary."""
         if (
             self.mint != mint or self.decimals != decimals or type(decimals) is not int
-            or self.profile != EVIDENCE_PROFILE or self.origin != ORIGIN
-            or self.cluster != "solana-mainnet" or self.provenance != "offline_real_contract_fixture"
+            or self.profile != profile or self.origin != ORIGIN
+            or self.cluster != "solana-mainnet" or self.provenance != mint_provenance(profile)
             or type(self.account_id) is not UUID or type(self.block_time_id) is not UUID
             or self.account_id == self.block_time_id
             or type(self.slot) is not int or not 0 < self.slot < 2**64
@@ -103,7 +107,7 @@ def _invalid_constant(_):
 
 
 async def _rpc(transport, budget, method, params, request_id, *, account_request_id=None):
-    if type(transport) is FixtureContractTransport:
+    if is_fixed_contract(transport):
         body = json.dumps({"jsonrpc": "2.0", "id": str(request_id), "method": method, "params": params}).encode()
         try:
             data = await transport.request(
@@ -183,7 +187,10 @@ def _mint_layout(result, floor, expected_decimals, *, observe_authorities):
 
 async def collect_mint_fixture(transport, budget, clock, *, mint, decimals, slot_floor=0, _record_authority=None):
     """Evaluate only explicitly injected mock payloads. Real network is unreachable."""
-    if type(transport) not in (httpx.MockTransport, FixtureContractTransport) or budget.profile != EVIDENCE_PROFILE:
+    if (
+        not (type(transport) is httpx.MockTransport and budget.profile == EVIDENCE_PROFILE)
+        and not (is_fixed_contract(transport) and budget.profile in EVIDENCE_BUDGETS)
+    ):
         raise MintEvidenceRejected("OFFLINE_EVIDENCE_CAPABILITY_REQUIRED")
     if (
         not is_valid_pool_address(mint) or type(decimals) is not int or not 0 <= decimals <= 255
@@ -215,6 +222,9 @@ async def collect_mint_fixture(transport, budget, clock, *, mint, decimals, slot
     except (ValueError, OverflowError, OSError):
         raise MintEvidenceRejected("ESTIMATED_SLOT_TIME_INVALID") from None
     paired = clock()
-    evidence = PairedMintEvidence(mint, decimals, supply, slot, block_time, account_id, block_id, started, paired)
-    evidence.assert_current(mint=mint, decimals=decimals, clock=paired)
+    evidence = PairedMintEvidence(
+        mint, decimals, supply, slot, block_time, account_id, block_id, started, paired,
+        profile=budget.profile, provenance=mint_provenance(budget.profile),
+    )
+    evidence.assert_current(mint=mint, decimals=decimals, clock=paired, profile=budget.profile)
     return evidence

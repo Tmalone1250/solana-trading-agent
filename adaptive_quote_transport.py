@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from adaptive_contract_transport import FixtureContractTransport, retry_seconds as _retry_seconds
+from adaptive_contract_transport import is_fixed_contract, retry_seconds as _retry_seconds
 from adaptive_quote import MAX_ATOMIC, CandidateQuoteRejected
 from config import SOL_MINT
 from state import is_valid_pool_address
@@ -228,7 +228,7 @@ async def fetch_gecko_discovery(handler, budget, clock, *, limit):
         dex = relation(relationships, "dex")
         if (
             mint is not None and mint != SOL_MINT and is_valid_pool_address(pool, mint=mint)
-            and (type(handler) is not FixtureContractTransport or item.get("type") == "pool")
+            and (not is_fixed_contract(handler) or item.get("type") == "pool")
             and item.get("id") == f"solana_{pool}"
             and relation(relationships, "quote_token") == f"solana_{SOL_MINT}"
             and isinstance(dex, str) and re.fullmatch(r"[a-z0-9_-]{1,32}", dex)
@@ -315,7 +315,7 @@ async def fetch_gemini_entry(handler, budget, clock, *, key, evidence):
 
 
 async def _request(handler, budget, clock, *, endpoint, params, protection=False, pool=None, mint=None, body=None, request_id=None):
-    if type(handler) is FixtureContractTransport:
+    if is_fixed_contract(handler):
         if mint is not None:
             raise CandidateQuoteRejected("FIXTURE_ENDPOINT_OUT_OF_SCOPE")
         return await handler.request(

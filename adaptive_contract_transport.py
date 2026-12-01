@@ -1,4 +1,4 @@
-"""Fixed provider contracts over injected fixtures. No network adapter is available."""
+"""Fixed provider contracts with an explicit, hard-disabled HTTPS adapter."""
 
 import asyncio
 from dataclasses import dataclass, field
@@ -7,11 +7,12 @@ from inspect import iscoroutinefunction
 import json
 import math
 import re
+import ssl
 from uuid import UUID
 
 import httpx
 
-from adaptive_budget import EVIDENCE_PROFILE, AttemptDenied
+from adaptive_budget import ACTUAL_PROFILE, EVIDENCE_PROFILE, AttemptDenied
 from adaptive_quote import MAX_ATOMIC, CandidateQuoteRejected
 from state import is_valid_pool_address
 
@@ -151,15 +152,33 @@ def _valid_query(endpoint, params):
     return not params
 
 
-class FixtureContractTransport:
-    """Build only fixed HTTPS requests and deliver them to a supplied mock handler."""
+class ActualActivationDenied(ValueError):
+    """Actual HTTPS requires a separate reviewed code change and operator authorization."""
 
-    def __init__(self, handler, keys):
-        if type(keys) is not FixtureKeys or not (
-            iscoroutinefunction(handler) or iscoroutinefunction(getattr(handler, "__call__", None))
+
+def _require_actual_activation():
+    # No flag, injected capability, environment setting or credential unlocks this build.
+    raise ActualActivationDenied("ACTUAL_PAPER_ACTIVATION_DISABLED")
+
+
+@dataclass(frozen=True)
+class ActualProviderCredentials:
+    jupiter: str = field(repr=False)
+    gemini: str = field(repr=False)
+
+    def __post_init__(self):
+        if self.jupiter == self.gemini or not all(
+            type(key) is str and re.fullmatch(r"[A-Za-z0-9_-]{16,256}", key)
+            and not key.lower().startswith("fixture-")
+            for key in (self.jupiter, self.gemini)
         ):
-            raise TypeError("OFFLINE_PROVIDER_FIXTURE_REQUIRED")
-        self._mock = httpx.MockTransport(handler)
+            raise ValueError("DISTINCT_SCOPED_PROVIDER_CREDENTIALS_REQUIRED")
+
+
+class _FixedContractTransport:
+    """Keep all charging, endpoints and decoding on one common boundary."""
+
+    def __init__(self, keys):
         self._keys = keys
         self._rpc_slots: dict[tuple[UUID, UUID], int] = {}
 
@@ -167,7 +186,14 @@ class FixtureContractTransport:
         self, budget, clock, endpoint, *, params, protection=False, pool=None,
         body=None, request_id=None, account_request_id=None,
     ):
-        if type(endpoint) is not str or endpoint not in _ENDPOINTS or budget.profile != EVIDENCE_PROFILE:
+        if type(self) is ActualContractTransport:
+            _require_actual_activation()
+            profile = ACTUAL_PROFILE
+        elif type(self) is FixtureContractTransport:
+            profile = EVIDENCE_PROFILE
+        else:
+            raise FixtureTransportRejected("FIXED_CONTRACT_CAPABILITY_REQUIRED")
+        if type(endpoint) is not str or endpoint not in _ENDPOINTS or budget.profile != profile:
             raise FixtureTransportRejected("FIXTURE_ENDPOINT_OUT_OF_SCOPE")
         if not _valid_query(endpoint, params) or type(protection) is not bool or (
             protection and endpoint not in ("order", "pinned_market")
@@ -210,16 +236,14 @@ class FixtureContractTransport:
             headers["x-goog-api-key"] = self._keys.gemini
         if method == "POST":
             headers["Content-Type"] = "application/json"
-        if request_id is not None and endpoint != "rpc":
+        if request_id is not None and endpoint != "rpc" and type(self) is FixtureContractTransport:
             headers["X-Chibi-Fixture-Request-ID"] = str(request_id)
         budget.charge(provider, protection=protection)
         response_limit = 2_000_000 if endpoint == "rpc" else 128 * 1024
         deadline = asyncio.get_running_loop().time() + 3
         try:
             async with asyncio.timeout_at(deadline):
-                async with httpx.AsyncClient(
-                    transport=self._mock, trust_env=False, follow_redirects=False, verify=True,
-                ) as client, client.stream(
+                async with self._client() as client, client.stream(
                     method, url, params=params or None, headers=headers, content=body,
                 ) as response:
                     if response.status_code == 429:
@@ -250,7 +274,6 @@ class FixtureContractTransport:
         except Exception:
             raise FixtureTransportRejected("FIXTURE_TRANSPORT_UNAVAILABLE") from None
 
-
     def _remember_context(self, payload, session_id, request_id):
         if type(payload) is not dict or (
             payload.get("jsonrpc") != "2.0" or payload.get("id") != str(request_id) or "error" in payload
@@ -261,3 +284,36 @@ class FixtureContractTransport:
         slot = context.get("slot") if type(context) is dict else None
         if type(slot) is int and 0 < slot < 2**64:
             self._rpc_slots[session_id, request_id] = slot
+
+
+class FixtureContractTransport(_FixedContractTransport):
+    def __init__(self, handler, keys):
+        if type(keys) is not FixtureKeys or not (
+            iscoroutinefunction(handler) or iscoroutinefunction(getattr(handler, "__call__", None))
+        ):
+            raise TypeError("OFFLINE_PROVIDER_FIXTURE_REQUIRED")
+        super().__init__(keys)
+        self._mock = httpx.MockTransport(handler)
+
+    def _client(self):
+        return httpx.AsyncClient(transport=self._mock, trust_env=False, follow_redirects=False)
+
+
+class ActualContractTransport(_FixedContractTransport):
+    def __init__(self, credentials):
+        _require_actual_activation()
+        if type(credentials) is not ActualProviderCredentials:
+            raise TypeError("SCOPED_PROVIDER_CREDENTIALS_REQUIRED")
+        super().__init__(credentials)
+
+    def _client(self):
+        _require_actual_activation()
+        # Load system roots explicitly. Exclude SSL_CERT_* and proxy environment overrides.
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.load_verify_locations(cafile="/etc/ssl/certs/ca-certificates.crt")
+        transport = httpx.AsyncHTTPTransport(verify=tls, trust_env=False, retries=0)
+        return httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False)
+
+
+def is_fixed_contract(transport):
+    return type(transport) in (FixtureContractTransport, ActualContractTransport)
