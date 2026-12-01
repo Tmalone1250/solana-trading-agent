@@ -67,9 +67,12 @@ class SyntheticCandidateRunner:
 
     def __init__(self, runtime, *, policy: RunnerPolicy, shield_fixture):
         profile = runtime.profile
-        if not runtime._candidate or runtime._recovered_candidate or not callable(shield_fixture) or (
-            profile.starting_sol, profile.trade_sol, profile.max_exposure_sol, profile.min_cash_sol
-        ) != (3.0, 0.1, 1.0, 0.5):
+        if (
+            not runtime._candidate or runtime._recovered_candidate or runtime._evidence_safety is not None
+            or not callable(shield_fixture)
+            or (profile.starting_sol, profile.trade_sol, profile.max_exposure_sol, profile.min_cash_sol)
+            != (3.0, 0.1, 1.0, 0.5)
+        ):
             raise ValueError("A fresh candidate smoke profile and explicit Shield fixture are required")
         self.runtime = runtime
         self.policy = policy

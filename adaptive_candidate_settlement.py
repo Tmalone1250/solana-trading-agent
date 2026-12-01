@@ -116,7 +116,7 @@ class BoundCandidateQuote:
                 str(bps): (sol_atoms * bps + 9999) // 10_000 for bps in (10, 50)
             },
             "session_pnl_delta_sol": session_pnl_delta,
-            "safety": safety.model_dump(mode="json") if safety is not None else None,
+            "safety": safety,
         }
 
 

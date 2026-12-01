@@ -6,7 +6,7 @@ import asyncio
 import base64
 import binascii
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from math import isfinite
 import struct
@@ -34,7 +34,11 @@ class ClockEvidence:
     synchronized: bool
 
     def validate(self):
-        if self.synchronized is not True or self.utc.utcoffset() is None or not isfinite(self.monotonic):
+        if (
+            self.synchronized is not True or type(self.utc) is not datetime
+            or self.utc.utcoffset() != timedelta(0) or type(self.monotonic) not in (int, float)
+            or not isfinite(self.monotonic)
+        ):
             raise MintEvidenceRejected("CLOCK_UNVERIFIED")
 
     def elapsed_from(self, prior):
@@ -69,9 +73,16 @@ class PairedMintEvidence:
             self.mint != mint or self.decimals != decimals or type(decimals) is not int
             or self.profile != EVIDENCE_PROFILE or self.origin != ORIGIN
             or self.cluster != "solana-mainnet" or self.provenance != "offline_real_contract_fixture"
+            or type(self.account_id) is not UUID or type(self.block_time_id) is not UUID
             or self.account_id == self.block_time_id
+            or type(self.slot) is not int or not 0 < self.slot < 2**64
+            or type(self.supply_atoms) is not int or not 0 <= self.supply_atoms < 2**64
+            or type(self.block_time) is not datetime or self.block_time.utcoffset() is None
+            or type(self.account_started) is not ClockEvidence
+            or type(self.paired_at) is not ClockEvidence or type(clock) is not ClockEvidence
         ):
             raise MintEvidenceRejected("MINT_EVIDENCE_IDENTITY_MISMATCH")
+        self.paired_at.elapsed_from(self.account_started)
         clock.elapsed_from(self.paired_at)
         if clock.elapsed_from(self.account_started) > 60:
             raise MintEvidenceRejected("ACCOUNT_EVIDENCE_STALE")
@@ -126,7 +137,7 @@ async def _rpc(transport, budget, method, params, request_id):
     return data["result"]
 
 
-def _mint_layout(result, floor, expected_decimals):
+def _mint_layout(result, floor, expected_decimals, *, observe_authorities):
     try:
         slot, value = result["context"]["slot"], result["value"]
         if type(slot) is not int or not max(1, floor) <= slot < 2**64:
@@ -147,14 +158,14 @@ def _mint_layout(result, floor, expected_decimals):
         raise MintEvidenceRejected("INVALID_MINT_LAYOUT") from None
     if mint_auth not in (0, 1) or freeze_auth not in (0, 1) or initialized != 1:
         raise MintEvidenceRejected("INVALID_MINT_LAYOUT")
-    if mint_auth or freeze_auth:
+    if (mint_auth or freeze_auth) and not observe_authorities:
         raise MintEvidenceRejected("ACTIVE_MINT_OR_FREEZE_AUTHORITY")
     if decimals != expected_decimals:
         raise MintEvidenceRejected("MINT_DECIMALS_MISMATCH")
-    return slot, supply
+    return slot, supply, bool(mint_auth), bool(freeze_auth)
 
 
-async def collect_mint_fixture(transport, budget, clock, *, mint, decimals, slot_floor=0):
+async def collect_mint_fixture(transport, budget, clock, *, mint, decimals, slot_floor=0, _record_authority=None):
     """Evaluate only explicitly injected mock payloads. Real network is unreachable."""
     if type(transport) is not httpx.MockTransport or budget.profile != EVIDENCE_PROFILE:
         raise MintEvidenceRejected("OFFLINE_EVIDENCE_CAPABILITY_REQUIRED")
@@ -170,7 +181,12 @@ async def collect_mint_fixture(transport, budget, clock, *, mint, decimals, slot
     if slot_floor:
         params["minContextSlot"] = slot_floor
     account = await _rpc(transport, budget, "getAccountInfo", [mint, params], account_id)
-    slot, supply = _mint_layout(account, slot_floor, decimals)
+    slot, supply, mint_auth, freeze_auth = _mint_layout(
+        account, slot_floor, decimals, observe_authorities=_record_authority is not None,
+    )
+    if mint_auth or freeze_auth:
+        _record_authority(started.utc, account_id)
+        raise MintEvidenceRejected("ACTIVE_MINT_OR_FREEZE_AUTHORITY")
     if clock().elapsed_from(started) > 60:
         raise MintEvidenceRejected("ACCOUNT_EVIDENCE_STALE")
     block_time = await _rpc(transport, budget, "getBlockTime", [slot], block_id)

@@ -15,7 +15,7 @@ class SyntheticCandidateSession:
     """Own an injected synthetic runtime. No listener or network transport is started."""
 
     def __init__(self, runtime, runner=None):
-        if not runtime._candidate or (
+        if not runtime._candidate or runtime._evidence_safety is not None or (
             (runner is None and not runtime._recovered_candidate)
             or (runner is not None and (runtime._recovered_candidate or runner.runtime is not runtime))
         ):

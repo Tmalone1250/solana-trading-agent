@@ -23,7 +23,10 @@ from pydantic import (
     PositiveInt, StringConstraints, ValidationError, model_validator,
 )
 
-from adaptive_budget import AttemptDenied, CandidateBudget
+from adaptive_adverse_store import SCHEMA as EVIDENCE_SAFETY_SCHEMA, AdverseStore
+from adaptive_budget import EVIDENCE_PROFILE, SYNTHETIC_PROFILE, AttemptDenied, CandidateBudget
+from adaptive_evidence_safety import EntrySafetyEvidence, EvidenceSafety
+from adaptive_mint_evidence import ClockEvidence
 from adaptive_candidate_settlement import (
     NETWORK_FEE_SOL, BoundCandidateQuote, SettlementIdentity, SyntheticSafety, check_entry_quote,
 )
@@ -202,10 +205,15 @@ class _Approval:
     evidence: EntryApproval
     candle: CandleEvidence | None
     synthetic_safety: SyntheticSafety | None = None
+    safety_evidence: EntrySafetyEvidence | None = None
+    evidence_clock: ClockEvidence | None = None
 
 
 class AdaptivePaperRuntime:
     """Single-owner offline seam. All transport calls go through the injected mock handler."""
+
+    _budget_profile = SYNTHETIC_PROFILE
+    _evidence_safety = None
 
     def __init__(
         self, config_path: Path, db_path: Path, *, handler, resume: bool = False,
@@ -215,6 +223,7 @@ class AdaptivePaperRuntime:
         self._clock = clock or (lambda: utc_now())
         self._monotonic = monotonic_clock
         self.profile = load_adaptive_profile(config_path, db_path, resume=resume)
+        self._check_runtime_profile()
         if not callable(handler):
             raise TypeError("An offline HTTP handler is required")
         self._recovered_candidate = self._candidate and resume
@@ -239,7 +248,7 @@ class AdaptivePaperRuntime:
             self._candidate_budget = (
                 CandidateBudget(self._monotonic, wall_clock=self._clock,
                                 connection=self._db._conn, lock=self._db._lock,
-                                resume=self._recovered_candidate)
+                                resume=self._recovered_candidate, profile=self._budget_profile)
                 if self._candidate else None
             )
             if self._recovered_candidate:
@@ -247,6 +256,13 @@ class AdaptivePaperRuntime:
         except BaseException:
             self.close()
             raise
+
+    def _check_runtime_profile(self):
+        pass
+
+    def _ownership_profile(self):
+        omitted = {"quote_policy"} if self.profile.quote_policy == "strict" else None
+        return self.profile.model_dump_json(exclude=omitted)
 
     @property
     def _candidate(self):
@@ -316,8 +332,7 @@ class AdaptivePaperRuntime:
     def _open_database(self, db_path: Path, resume: bool) -> AgentDatabase:
         marker = db_path.parent / ".chibi-adaptive-paper"
         # Preserve ownership markers for strict-mode databases created before policy selection.
-        omitted = {"quote_policy"} if self.profile.quote_policy == "strict" else None
-        digest = sha256(self.profile.model_dump_json(exclude=omitted).encode()).hexdigest()
+        digest = sha256(self._ownership_profile().encode()).hexdigest()
         expected_marker = f"CGPT-001\n{db_path.name}\n{digest}\n"
         if resume and (
             marker.is_symlink() or not marker.is_file() or marker.read_text() != expected_marker
@@ -518,6 +533,8 @@ class AdaptivePaperRuntime:
         synthetic_safety: SyntheticSafety | None = None,
     ) -> None:
         """Register the authoritative version produced by an upstream deterministic caller."""
+        if self._evidence_safety is not None:
+            raise AdaptiveRejected("EVIDENCE_RUNTIME_COLLECTION_REQUIRED")
         approval = EntryApproval.model_validate(approval.model_dump())
         if (
             approval.mint == SOL_MINT
@@ -535,10 +552,19 @@ class AdaptivePaperRuntime:
         snapshot = _Approval(approval, deepcopy(candle), synthetic_safety)
         self._validate_approval(snapshot, self._clock())
         with self._db._lock:
-            if approval.evidence_version <= self._evidence_versions.get(approval.mint, 0):
-                raise AdaptiveRejected("EVIDENCE_VERSION_NOT_ADVANCED")
-            self._evidence_versions[approval.mint] = approval.evidence_version
-            self._approvals[approval.mint] = snapshot
+            self._register_approval(snapshot)
+
+    def _register_approval(self, snapshot):
+        approval = snapshot.evidence
+        if approval.evidence_version <= self._evidence_versions.get(approval.mint, 0):
+            raise AdaptiveRejected("EVIDENCE_VERSION_NOT_ADVANCED")
+        self._evidence_versions[approval.mint] = approval.evidence_version
+        self._approvals[approval.mint] = snapshot
+
+    def _check_evidence_safety(self, snapshot, *, quote=None):
+        return self._evidence_safety.check(
+            snapshot.safety_evidence, snapshot.evidence, snapshot.evidence_clock, quote=quote,
+        )
 
     def invalidate_approval(self, mint: str, version: int) -> bool:
         """Revoke an approval when newer evidence cannot support an entry."""
@@ -688,7 +714,12 @@ class AdaptivePaperRuntime:
             raise AdaptiveRejected("INVALID_OBSERVATION_IDENTITY")
         is_buy = order.side == "BUY"
         input_mint, output_mint = (SOL_MINT, order.mint) if is_buy else (order.mint, SOL_MINT)
-        started_at, observed_at = self._monotonic(), self._clock()
+        evidence_buy = is_buy and self._evidence_safety is not None
+        if evidence_buy:
+            sample = self._evidence_safety.entry_clock()
+            started_at, observed_at = sample.monotonic, sample.utc
+        else:
+            started_at, observed_at = self._monotonic(), self._clock()
         if not math.isfinite(started_at) or observed_at.utcoffset() is None:
             raise AdaptiveRejected("INVALID_CANDIDATE_CLOCK")
         try:
@@ -699,6 +730,9 @@ class AdaptivePaperRuntime:
             )
         except AttemptDenied as exc:
             raise AdaptiveRejected(str(exc)) from None
+        finally:
+            if evidence_buy:
+                received = self._evidence_safety.entry_clock()
         receipt = validate_metis_candidate(
             response, input_mint=input_mint, output_mint=output_mint, amount=order.amount_atomic,
             observed_at=observed_at, started_at=started_at,
@@ -706,10 +740,10 @@ class AdaptivePaperRuntime:
         # The candidate transport has no qualified block-height source.
         if receipt.last_valid_block_height is not None:
             raise AdaptiveRejected("CANDIDATE_BLOCK_EXPIRY_UNVERIFIABLE")
-        now = self._clock()
+        now, tick = (received.utc, received.monotonic) if evidence_buy else (self._clock(), self._monotonic())
         if now.utcoffset() is None or now < observed_at:
             raise AdaptiveRejected("INVALID_CANDIDATE_CLOCK")
-        receipt.assert_current(now, self._monotonic())
+        receipt.assert_current(now, tick)
         return receipt
 
     async def _quote(self, order: PendingOrder, client: httpx.AsyncClient) -> tuple[dict, int, datetime]:
@@ -780,7 +814,8 @@ class AdaptivePaperRuntime:
                 or snapshot.evidence.order_id != request.order_id
             ):
                 raise AdaptiveRejected("MISSING_OR_STALE_APPROVAL")
-            order = self._validate_approval(snapshot, self._clock())
+            now = self._check_evidence_safety(snapshot).utc if self._evidence_safety else self._clock()
+            order = self._validate_approval(snapshot, now)
             if db._conn.execute(
                 "SELECT 1 FROM adaptive_fills WHERE side = 'BUY' AND mint = ?", [request.mint]
             ).fetchone():
@@ -803,10 +838,13 @@ class AdaptivePaperRuntime:
             safety_started = self._clock()
             candidate = safety = None
             if self._candidate:
-                safety = snapshot.synthetic_safety
-                if safety is None:
-                    safety = self._candidate_safety_for(order.mint, safety_started)
-                safety.assert_safe(order.mint, safety_started)
+                if self._evidence_safety is not None:
+                    safety = snapshot.safety_evidence
+                else:
+                    safety = snapshot.synthetic_safety
+                    if safety is None:
+                        safety = self._candidate_safety_for(order.mint, safety_started)
+                    safety.assert_safe(order.mint, safety_started)
                 identity = self._settlement_identity(order, request, approval=snapshot.evidence)
                 candidate = BoundCandidateQuote(
                     identity, await self._candidate_quote(order, protection=False),
@@ -821,12 +859,15 @@ class AdaptivePaperRuntime:
                 self._assert_unfilled(request.order_id)
                 if self._approvals.get(request.mint) is not snapshot:
                     raise AdaptiveRejected("APPROVAL_SUPERSEDED")
-                now = self._clock()
+                now = self._check_evidence_safety(snapshot).utc if self._evidence_safety else self._clock()
                 current_order = self._validate_approval(snapshot, now)
                 if candidate is not None:
                     identity = self._settlement_identity(current_order, request, approval=snapshot.evidence)
                     self._candidate_loss_check()
-                    check_entry_quote(candidate, snapshot.evidence.price_native)
+                    price = (
+                        safety.market.price_native if type(safety) is EntrySafetyEvidence else snapshot.evidence.price_native
+                    )
+                    check_entry_quote(candidate, price)
                 else:
                     self._assert_quote_age(requested_at)
                 if candidate is None and (now - safety_started).total_seconds() > self.profile.safety_age_seconds:
@@ -853,6 +894,7 @@ class AdaptivePaperRuntime:
                 self._settle(
                     request.order_id, order, opened, quote, requested_at, out, spent, -spent - fee, -fee, position,
                     candidate=candidate, identity=identity if candidate else None, safety=safety,
+                    entry_snapshot=snapshot,
                 )
         finally:
             db.release_buy_reservation(reservation)
@@ -958,10 +1000,19 @@ class AdaptivePaperRuntime:
     def _settle(
         self, order_id: UUID, order: PendingOrder, opened: str, quote: dict | None, requested_at: datetime, out: int,
         sol_value: float, cash_delta: float, pnl_delta: float, position: dict | None = None,
-        *, candidate=None, identity=None, safety=None,
+        *, candidate=None, identity=None, safety=None, entry_snapshot=None,
     ) -> None:
         if candidate is not None:
-            quote_evidence = candidate.evidence(safety, pnl_delta)
+            safety_record = None
+            if type(safety) is EntrySafetyEvidence:
+                safety_record = safety.as_record()
+                safety_record["approval_monotonic"] = entry_snapshot.evidence_clock.monotonic
+                safety_record["evidence_version"] = entry_snapshot.evidence.evidence_version
+            elif safety is not None:
+                safety_record = safety.model_dump(mode="json")
+            quote_evidence = candidate.evidence(safety_record, pnl_delta)
+            if self._evidence_safety is not None:
+                quote_evidence["runtime_profile"] = EVIDENCE_PROFILE
             impact = str(candidate.quote.impact_pct)
         else:
             quote_evidence = {
@@ -975,15 +1026,22 @@ class AdaptivePaperRuntime:
             impact = extract_raw_price_impact(quote)
         serialized = json.dumps(quote_evidence)
         if candidate is not None:
-            now = self._clock()
-            candidate.check(identity, now, self._monotonic())
-            if order.side == "SELL" and self._candidate_budget.phase() == "ENDED":
-                raise AdaptiveRejected("CANDIDATE_SHUTDOWN_ENDED")
-            if safety is not None:
+            if self._evidence_safety is not None and order.side == "BUY":
                 self._require_candidate_entry_reserve()
-                safety.assert_safe(order.mint, now)
-                if (now - identity.approval[1]).total_seconds() > 15:
-                    raise AdaptiveRejected("CANDIDATE_APPROVAL_OR_MARK_STALE")
+                if self._approvals.get(order.mint) is not entry_snapshot:
+                    raise AdaptiveRejected("APPROVAL_SUPERSEDED")
+                sample = self._check_evidence_safety(entry_snapshot, quote=candidate.quote)
+                candidate.check(identity, sample.utc, sample.monotonic)
+            else:
+                now = self._clock()
+                candidate.check(identity, now, self._monotonic())
+                if order.side == "SELL" and self._candidate_budget.phase() == "ENDED":
+                    raise AdaptiveRejected("CANDIDATE_SHUTDOWN_ENDED")
+                if safety is not None:
+                    self._require_candidate_entry_reserve()
+                    safety.assert_safe(order.mint, now)
+                    if (now - identity.approval[1]).total_seconds() > 15:
+                        raise AdaptiveRejected("CANDIDATE_APPROVAL_OR_MARK_STALE")
         self._db.apply_trade_settlement(
             lane="chart", side=order.side, mint=order.mint, opened_at=opened,
             sol_delta=cash_delta, pnl_delta=pnl_delta, new_pos_dict=position,
@@ -999,3 +1057,85 @@ class AdaptivePaperRuntime:
                 "jupiter_price_impact_raw": impact,
             },
         )
+
+
+class EvidencePaperRuntime(AdaptivePaperRuntime):
+    """Explicit mock-only paper profile, unavailable through the existing startup paths."""
+
+    _budget_profile = EVIDENCE_PROFILE
+
+    def __init__(
+        self, config_path, db_path, *, handler, clock, monotonic_clock, clock_synchronized,
+        safety_directory: Path, owner: UUID, min_liquidity_usd, historical_fixture=None, resume=False,
+    ):
+        if not all(callable(source) for source in (handler, clock, monotonic_clock, clock_synchronized)):
+            raise TypeError("Explicit offline fixture handler and clock inputs required")
+        if historical_fixture is not None and not callable(historical_fixture):
+            raise TypeError("Expected an injected historical fixture source")
+        if (
+            type(owner) is not UUID or owner.int == 0 or not safety_directory.is_absolute()
+            or str(safety_directory) != os.path.normpath(safety_directory)
+        ):
+            raise ValueError("Invalid evidence safety ownership parameters")
+        if type(min_liquidity_usd) not in (Decimal, int, float):
+            raise ValueError("Expected a numeric liquidity minimum")
+        minimum = Decimal(str(min_liquidity_usd))
+        if not minimum.is_finite() or minimum <= 0:
+            raise ValueError("Expected a positive finite liquidity minimum")
+        self._ownership = (EVIDENCE_SAFETY_SCHEMA, EVIDENCE_PROFILE, str(safety_directory), str(owner), str(minimum))
+        self._safety_store = None
+        if not resume:
+            self._safety_store = AdverseStore(safety_directory, owner)
+        self._evidence_safety = EvidenceSafety(
+            self, self._safety_store, owner, clock_synchronized, minimum, historical_fixture,
+        )
+        try:
+            super().__init__(
+                config_path, db_path, handler=handler, clock=clock, monotonic_clock=monotonic_clock,
+                resume=resume, synthetic_resume=resume,
+            )
+        except BaseException:
+            if self._safety_store is not None:
+                self._safety_store.close()
+            raise
+
+    def _check_runtime_profile(self):
+        profile = self.profile
+        if (
+            not self._candidate or profile.starting_sol != 3.0 or profile.trade_sol != 0.1
+            or profile.max_exposure_sol != 1.0 or profile.min_cash_sol != 0.5
+        ):
+            raise AdaptiveRejected("INCOMPATIBLE_EVIDENCE_PAPER_PROFILE")
+
+    def _ownership_profile(self):
+        return json.dumps((super()._ownership_profile(), self._ownership))
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if self._safety_store is not None:
+                self._safety_store.close()
+
+    async def collect_and_approve(self, *, mint, pool, dex):
+        """Create an approval only from evidence gathered by this runtime."""
+        with self._db._lock:
+            self._candidate_loss_check()
+            self._require_candidate_entry_reserve()
+        evidence = await self._evidence_safety.collect(mint=mint, pool=pool, dex=dex)
+        with self._db._lock:
+            self._evidence_safety.finish(evidence)
+            self._require_candidate_entry_reserve()
+            now = self._evidence_safety.entry_clock()
+            approval = EntryApproval(
+                order_id=uuid4(), mint=mint, symbol=evidence.token.symbol or mint, pool=pool, dex=dex,
+                evidence_version=self._evidence_versions.get(mint, 0) + 1,
+                amount_atomic=round(self.profile.trade_sol * LAMPORTS_PER_SOL),
+                approved_at=now.utc, price_observed_at=evidence.market.observed_at,
+                price_native=float(evidence.market.price_native), decimals=evidence.token.decimals,
+            )
+            snapshot = _Approval(approval, None, safety_evidence=evidence, evidence_clock=now)
+            self._check_evidence_safety(snapshot)
+            self._validate_approval(snapshot, now.utc)
+            self._register_approval(snapshot)
+            return approval.model_copy()

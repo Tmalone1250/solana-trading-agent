@@ -74,14 +74,19 @@ class TokenV2Evidence:
     symbol: str | None = None
 
 
-async def fetch_token_v2_search(handler, budget, clock, *, mint):
+async def fetch_token_v2_search(handler, budget, clock, *, mint, request_id=None):
     if not is_valid_pool_address(mint):
         raise CandidateQuoteRejected("INVALID_TOKEN_REQUEST")
-    payload = await _request(handler, budget, clock, endpoint="token_search", params={"query": mint})
-    rows = _token_rows(payload)
-    if len(rows) != 1 or rows[0].mint != mint:
-        raise CandidateQuoteRejected("TOKEN_V2_UNAVAILABLE")
-    return rows[0]
+    payload = await _request(handler, budget, clock, endpoint="token_search", params={"query": mint}, request_id=request_id)
+    try:
+        rows = _token_rows(payload)
+        if len(rows) == 1 and rows[0].mint == mint:
+            return rows[0]
+    except CandidateQuoteRejected:
+        if request_id is None:
+            raise
+    reason = "TOKEN_V2_SCHEMA_OR_IDENTITY_INVALID" if request_id is not None else "TOKEN_V2_UNAVAILABLE"
+    raise CandidateQuoteRejected(reason)
 
 
 async def fetch_token_v2_trending(handler, budget, clock):
@@ -123,7 +128,7 @@ class PinnedMarket:
     return_1h_pct: float | None = None
 
 
-async def fetch_pinned_market(handler, budget, clock, *, pool, mint, dex, protection=False):
+async def fetch_pinned_market(handler, budget, clock, *, pool, mint, dex, protection=False, request_id=None):
     """Request only a pinned Solana pool and validate the exact base mint and DEX."""
     if (
         not is_valid_pool_address(mint) or not is_valid_pool_address(pool, mint=mint)
@@ -135,10 +140,12 @@ async def fetch_pinned_market(handler, budget, clock, *, pool, mint, dex, protec
         raise CandidateQuoteRejected("INVALID_MARKET_CLOCK")
     payload = await _request(
         handler, budget, clock, endpoint="pinned_market", protection=protection, pool=pool, params={},
+        request_id=request_id,
     )
+    invalid = "PINNED_MARKET_SCHEMA_OR_IDENTITY_INVALID" if request_id is not None else "PINNED_MARKET_UNAVAILABLE"
     pairs = payload.get("pairs") if isinstance(payload, dict) else None
     if not isinstance(pairs, list) or len(pairs) != 1 or not isinstance(pairs[0], dict):
-        raise CandidateQuoteRejected("PINNED_MARKET_UNAVAILABLE")
+        raise CandidateQuoteRejected(invalid)
     pair = pairs[0]
     base = pair.get("baseToken")
     quote = pair.get("quoteToken")
@@ -149,7 +156,7 @@ async def fetch_pinned_market(handler, budget, clock, *, pool, mint, dex, protec
         or not isinstance(quote, dict) or quote.get("address") != SOL_MINT
         or not isinstance(liquidity, dict)
     ):
-        raise CandidateQuoteRejected("PINNED_MARKET_UNAVAILABLE")
+        raise CandidateQuoteRejected(invalid)
     flow = _obj(_obj(pair.get("txns")).get("m5"))
     change = _obj(pair.get("priceChange"))
     def count(value):
@@ -158,9 +165,14 @@ async def fetch_pinned_market(handler, budget, clock, *, pool, mint, dex, protec
     def change_pct(value):
         return value if type(value) in (float, int) and -100 <= value <= 10**9 else None
 
+    try:
+        price = _market_decimal(pair.get("priceNative"), allow_zero=False)
+        liquidity_usd = _market_decimal(liquidity.get("usd"), allow_zero=True)
+    except CandidateQuoteRejected:
+        raise CandidateQuoteRejected(invalid) from None
+
     return PinnedMarket(
-        pool, mint, dex, observed_at, _market_decimal(pair.get("priceNative"), allow_zero=False),
-        _market_decimal(liquidity.get("usd"), allow_zero=True),
+        pool, mint, dex, observed_at, price, liquidity_usd,
         count(flow.get("buys")), count(flow.get("sells")),
         change_pct(change.get("m5")), change_pct(change.get("h1")),
     )
@@ -302,7 +314,7 @@ async def fetch_gemini_entry(handler, budget, clock, *, key, evidence):
     return choice
 
 
-async def _request(handler, budget, clock, *, endpoint, params, protection=False, pool=None, mint=None, body=None):
+async def _request(handler, budget, clock, *, endpoint, params, protection=False, pool=None, mint=None, body=None, request_id=None):
     if endpoint not in _ENDPOINTS:
         raise CandidateQuoteRejected("INVALID_PROVIDER_ENDPOINT")
     provider, url, keys = _ENDPOINTS[endpoint]
@@ -325,6 +337,9 @@ async def _request(handler, budget, clock, *, endpoint, params, protection=False
         raise CandidateQuoteRejected("INVALID_PROVIDER_PARAMETERS")
     if type(handler) is not httpx.MockTransport:
         raise CandidateQuoteRejected("CANDIDATE_MOCK_TRANSPORT_REQUIRED")
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    if request_id is not None:
+        headers["X-Chibi-Fixture-Request-ID"] = str(request_id)
     budget.charge(provider, protection=protection)
     try:
         async with asyncio.timeout(3):
@@ -332,7 +347,7 @@ async def _request(handler, budget, clock, *, endpoint, params, protection=False
                 transport=handler, trust_env=False, follow_redirects=False,
             ) as client, client.stream(
                 method, url, params=params or None, content=body,
-                headers={"Content-Type": "application/json"} if body is not None else None,
+                headers=headers or None,
             ) as response:
                 if response.status_code == 429:
                     budget.backoff(provider, _retry_seconds(response.headers.get("Retry-After"), clock()))
