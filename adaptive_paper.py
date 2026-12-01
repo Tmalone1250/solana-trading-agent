@@ -6,10 +6,11 @@ import fcntl
 import json
 import math
 import os
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -207,7 +208,7 @@ class AdaptivePaperRuntime:
 
     def __init__(
         self, config_path: Path, db_path: Path, *, handler, resume: bool = False,
-        clock=None, monotonic_clock=monotonic, synthetic_safety=None,
+        clock=None, monotonic_clock=monotonic, synthetic_safety=None, synthetic_resume=False,
     ):
         self._synthetic_safety = synthetic_safety
         self._clock = clock or (lambda: utc_now())
@@ -215,14 +216,15 @@ class AdaptivePaperRuntime:
         self.profile = load_adaptive_profile(config_path, db_path, resume=resume)
         if not callable(handler):
             raise TypeError("An offline HTTP handler is required")
-        if self.profile.quote_policy == "metis_candidate" and resume:
+        self._recovered_candidate = self._candidate and resume
+        if self._recovered_candidate and (synthetic_resume is not True or not callable(clock)):
             raise AdaptiveRejected("CANDIDATE_RESUME_DISABLED")
         self._config = self.profile.execution_checks()
         self._transport = httpx.MockTransport(handler)
         self._approvals: dict[str, _Approval] = {}
         self._evidence_versions: dict[str, int] = {}
         self._exit_claims: set[str] = set()
-        self._protection_degraded = False
+        self._protection_degraded = self._recovered_candidate
         self._protection_owner = None
         self._directory_fd = self._own_directory(db_path, resume)
         try:
@@ -231,11 +233,16 @@ class AdaptivePaperRuntime:
             os.close(self._directory_fd)
             raise
         try:
+            if self._recovered_candidate:
+                self._validate_candidate_ledger()
             self._candidate_budget = (
                 CandidateBudget(self._monotonic, wall_clock=self._clock,
-                                connection=self._db._conn, lock=self._db._lock)
+                                connection=self._db._conn, lock=self._db._lock,
+                                resume=self._recovered_candidate)
                 if self._candidate else None
             )
+            if self._recovered_candidate:
+                self._reconcile_candidate_exit()
         except BaseException:
             self.close()
             raise
@@ -271,6 +278,8 @@ class AdaptivePaperRuntime:
             raise AdaptiveRejected("CANDIDATE_SESSION_LOSS_HIT")
 
     def _require_candidate_entry_reserve(self):
+        if self._recovered_candidate:
+            raise AdaptiveRejected("CANDIDATE_RECOVERY_EXIT_ONLY")
         if self._protection_degraded or self._pending_candidate_exit():
             raise AdaptiveRejected("CANDIDATE_PROTECTION_DEGRADED")
         try:
@@ -311,7 +320,9 @@ class AdaptivePaperRuntime:
             or Path(f"{db_path}.wal").is_symlink()
         ):
             raise ValueError("Adaptive database ownership or profile does not match")
-        db = AgentDatabase(str(db_path), starting_sol=self.profile.starting_sol)
+        db = AgentDatabase(
+            str(db_path), starting_sol=self.profile.starting_sol, initialize=not self._recovered_candidate,
+        )
         try:
             if resume:
                 db._conn.execute("SELECT order_id FROM adaptive_fills LIMIT 0")
@@ -326,6 +337,10 @@ class AdaptivePaperRuntime:
                 )
                 if self._candidate:
                     db._conn.execute(
+                        "CREATE TABLE adaptive_candidate_protection ("
+                        "id INTEGER PRIMARY KEY CHECK (id = 1), hard_loss VARCHAR NOT NULL)"
+                    )
+                    db._conn.execute(
                         "CREATE TABLE adaptive_candidate_exits ("
                         "lifecycle_id UUID PRIMARY KEY, order_id UUID NOT NULL UNIQUE, "
                         "position_version BIGINT NOT NULL, quantity BIGINT NOT NULL, "
@@ -337,6 +352,129 @@ class AdaptivePaperRuntime:
             db.close()
             raise
         return db
+
+    def _candidate_hard_loss(self, requested=None):
+        db = self._db
+        with db._lock:
+            rows = db._conn.execute(
+                "SELECT id, hard_loss FROM adaptive_candidate_protection LIMIT 2"
+            ).fetchall()
+            if not rows:
+                if requested is not None and not self._recovered_candidate:
+                    db._conn.execute("INSERT INTO adaptive_candidate_protection VALUES (1, ?)", [str(requested)])
+                    return requested
+                if requested is not None:
+                    raise AdaptiveRejected("CANDIDATE_RECOVERY_PROTECTION_CONFIG_MISSING")
+                return None
+            try:
+                if len(rows) == 1 and rows[0][0] == 1:
+                    value = Decimal(rows[0][1])
+                    if value.is_finite() and 0 < value <= 1 and (requested is None or requested == value):
+                        return value
+            except (InvalidOperation, TypeError):
+                pass
+            raise AdaptiveRejected("INVALID_CANDIDATE_PROTECTION_CONFIG")
+
+    def _validate_candidate_ledger(self):
+        """Reconcile the owned fixture book against immutable fills before accepting resume."""
+        db = self._db
+        conn = db._conn
+        state = self.portfolio()
+        positions = state["chart_positions"]
+        if state["whale_positions"] or len(positions) > 1 or get_inflight_buy_reservations(db.db_path):
+            raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_EXPOSURE")
+        self._candidate_hard_loss()
+        fills = {}
+        open_fills = {}
+        trade_evidence = Counter()
+        cash_atoms = round(self.profile.starting_sol * LAMPORTS_PER_SOL)
+        fee_atoms = round(self._network_fee * LAMPORTS_PER_SOL)
+        for order_id, mint, side, raw in conn.execute(
+            "SELECT order_id, mint, side, quote FROM adaptive_fills ORDER BY rowid LIMIT 206"
+        ).fetchall():
+            if len(fills) >= 205 or order_id in fills:
+                raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_FILLS")
+            fill = json.loads(raw)
+            lifecycle = fill["lifecycle_id"]
+            qty, out = fill["input_atomic"], fill["simulated_output"]
+            pool, dex, decimals = (fill[key] for key in ("observation_pool", "observation_dex", "decimals"))
+            if (
+                side not in ("BUY", "SELL") or fill["source"] != "SYNTHETIC_METIS_ORDER"
+                or (fill["order_id"], fill["side"]) != (order_id, side)
+                or str(UUID(order_id)) != order_id or str(UUID(lifecycle)) != lifecycle
+                or not is_valid_pool_address(mint) or not is_valid_pool_address(pool, mint=mint)
+                or not isinstance(dex, str) or not dex
+                or type(decimals) is not int or not 0 <= decimals <= 18
+                or any(type(amount) is not int or amount <= 0 for amount in (qty, out, fill["version"]))
+                or (fill["input_mint"], fill["output_mint"]) != (
+                    (SOL_MINT, mint) if side == "BUY" else (mint, SOL_MINT)
+                )
+            ):
+                raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_FILLS")
+            if side == "BUY":
+                if lifecycle != order_id or open_fills:
+                    raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_BUY")
+                open_fills[lifecycle] = (mint, pool, dex, decimals, out, qty)
+                cash_atoms -= qty + fee_atoms
+                pnl_atoms = -fee_atoms
+            else:
+                entry = open_fills.pop(lifecycle, None)
+                if entry is None or entry[:5] != (mint, pool, dex, decimals, qty):
+                    raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_SELL")
+                cash_atoms += out - fee_atoms
+                pnl_atoms = out - fee_atoms - entry[-1]
+            if fill["session_pnl_delta_sol"] != pnl_atoms / LAMPORTS_PER_SOL:
+                raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_PNL")
+            fills[order_id] = fill
+            trade_pnl = None if side == "BUY" else pnl_atoms / LAMPORTS_PER_SOL
+            trade_evidence[side, mint, qty, out, pool, dex, trade_pnl] += 1
+        trades = conn.execute(
+            "SELECT side, mint, in_amount, out_amount, pair_address, dex_id, pnl_sol, mode, strategy, "
+            "tx_fee_sol, fee_status FROM trades LIMIT 206"
+        ).fetchall()
+        if (
+            any(row[7:] != ("paper", "ADAPTIVE_PAPER", self._network_fee, "PAPER_ASSUMED") for row in trades)
+            or Counter(row[:7] for row in trades) != trade_evidence
+            or cash_atoms < 0 or cash_atoms != round(state["sol_balance"] * LAMPORTS_PER_SOL)
+            or len(positions) != len(open_fills)
+        ):
+            raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_LEDGER")
+        for position in positions:
+            lifecycle = position["lifecycle_id"]
+            current = (
+                position["mint"], position["pair_address"], position["dex_id"], position["decimals"],
+                position["token_amount"], round(position["remaining_cost_basis_sol"] * LAMPORTS_PER_SOL),
+            )
+            if (
+                open_fills.get(lifecycle) != current or position["entry_fee_sol"] != self._network_fee
+                or type(position["position_version"]) is not int or position["position_version"] < 1
+            ):
+                raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_POSITION")
+        pending = conn.execute(
+            "SELECT lifecycle_id, order_id, position_version, quantity, trigger "
+            "FROM adaptive_candidate_exits LIMIT 2"
+        ).fetchall()
+        if len(pending) > 1:
+            raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_INTENT")
+        for lifecycle, order_id, version, qty, trigger in pending:
+            fill = fills.get(str(order_id))
+            if (
+                trigger not in ("HARD_STOP", "SESSION_SHUTDOWN") or lifecycle == order_id
+                or version is None or version < 1 or qty is None or qty < 1
+            ):
+                raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_INTENT")
+            if fill is not None:
+                if (
+                    str(lifecycle) in open_fills or
+                    (fill["side"], fill["lifecycle_id"], fill["version"], fill["input_atomic"])
+                    != ("SELL", str(lifecycle), version, qty)
+                ):
+                    raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_INTENT")
+            elif not positions or (
+                positions[0]["lifecycle_id"] != str(lifecycle)
+                or positions[0]["token_amount"] != qty or positions[0]["position_version"] < version
+            ):
+                raise AdaptiveRejected("INVALID_CANDIDATE_RECOVERY_INTENT")
 
     def close(self) -> None:
         if self._directory_fd is not None:

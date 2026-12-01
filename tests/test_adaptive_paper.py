@@ -976,3 +976,134 @@ async def test_synthetic_shutdown_settles_only_inside_horizon(candidate_fixture,
     else:
         assert runner.status == "EXIT_SETTLED"
         assert len(runtime.closed_trades()) == 1
+
+
+def reopen_candidate(runtime, now, mono, *, opted_in=True):
+    from pathlib import Path
+
+    db = Path(runtime._db.db_path)
+    config = db.parent.parent / "0.adaptive.json"
+    return AdaptivePaperRuntime(
+        config, db, handler=runtime._transport.handle_async_request,
+        resume=True, synthetic_resume=opted_in,
+        clock=lambda: now[0], monotonic_clock=lambda: mono[0],
+    )
+
+
+@pytest.mark.asyncio
+async def test_synthetic_resume_recovers_pending_exit_after_ordinary_exhaustion(candidate_fixture):
+    runtime, now, mono, calls, _, _ = candidate_fixture
+    runner, market, sell_result = protection_fixture(candidate_fixture)
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    position, = runtime.portfolio()["chart_positions"]
+    preview = runtime._exit_order(sell(position), position)
+    for _ in range(3):
+        await runtime.inspect_candidate_quote(preview)
+    market["price"] = "0.03"
+    sell_result["status"] = 503
+    await runner.tick()
+    pending = runtime._pending_candidate_exit()
+    session_id = runtime._candidate_budget.session_id
+    with pytest.raises(BlockingIOError):
+        reopen_candidate(runtime, now, mono)
+    runtime.close()
+    with pytest.raises(AdaptiveRejected, match="CANDIDATE_RESUME_DISABLED"):
+        reopen_candidate(runtime, now, mono, opted_in=False)
+    now[0] += timedelta(seconds=20)
+    mono[0] = 12000
+    reopened = reopen_candidate(runtime, now, mono)
+    try:
+        assert reopened._candidate_budget.session_id == session_id
+        assert reopened._candidate_budget._counts["jupiter", False] == 4
+        assert reopened._pending_candidate_exit() == pending
+        with pytest.raises(AdaptiveRejected, match="EXIT_ALREADY_IN_FLIGHT"):
+            await reopened.inspect_candidate_quote(preview)
+        with pytest.raises(AdaptiveRejected, match="INVALID_CANDIDATE_PROTECTION_CONFIG"):
+            SyntheticCandidateProtection(reopened, hard_loss_fraction=0.2)
+        restored = SyntheticCandidateProtection(reopened)
+        assert restored._hard_loss == runner._hard_loss
+        sell_result["status"] = 200
+        await restored.tick()
+        assert len(calls) == 5 and restored.status == "EXIT_UNAVAILABLE"
+        advance(now, mono, 15)
+        await restored.tick()
+        assert len(calls) == 6 and restored.status == "EXIT_SETTLED"
+        assert candidate_evidence(reopened, pending[1])["lifecycle_id"] == str(evidence.order_id)
+        assert len(reopened.closed_trades()) == 1 and market["attempts"] == 1
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt", [False, True])
+async def test_resume_reconciles_only_matching_committed_sell(candidate_fixture, corrupt):
+    runtime, now, mono, _, _, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    pending = runtime._protection_request(evidence.order_id, "HARD_STOP")
+    await runtime.execute(pending)
+    assert runtime._pending_candidate_exit() is not None
+    if corrupt:
+        runtime._db._conn.execute("UPDATE adaptive_candidate_exits SET quantity = quantity + 1")
+    runtime.close()
+    if corrupt:
+        with pytest.raises(AdaptiveRejected, match="INVALID_CANDIDATE_RECOVERY_INTENT"):
+            reopen_candidate(runtime, now, mono)
+        return
+    reopened = reopen_candidate(runtime, now, mono)
+    try:
+        assert reopened._pending_candidate_exit() is None
+        assert len(reopened.closed_trades()) == 1
+        with pytest.raises(AdaptiveRejected, match="ORDER_ALREADY_SETTLED"):
+            await reopened.execute(pending)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_after_cutoff_preserves_unresolved_exposure(candidate_fixture):
+    runtime, now, mono, calls, _, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    pending = runtime._protection_request(evidence.order_id, "HARD_STOP")
+    runtime.close()
+    now[0] += timedelta(seconds=960)
+    reopened = reopen_candidate(runtime, now, mono)
+    try:
+        restored = SyntheticCandidateProtection(reopened)
+        assert not await restored.tick()
+        assert restored.status == "UNRESOLVED_AT_SHUTDOWN"
+        assert reopened._pending_candidate_exit()[1] == pending.order_id
+        assert len(reopened.portfolio()["chart_positions"]) == 1 and len(calls) == 1
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_recovered_session_rejects_entry_and_can_exit_during_shutdown(candidate_fixture):
+    runtime, now, mono, calls, _, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    runtime.close()
+    now[0] += timedelta(seconds=890)
+    reopened = reopen_candidate(runtime, now, mono)
+    try:
+        fresh = approval(address(99), at=now[0])
+        reopened.approve(fresh)
+        with pytest.raises(AdaptiveRejected, match="CANDIDATE_RECOVERY_EXIT_ONLY"):
+            await reopened.execute(buy(fresh))
+        assert len(calls) == 1
+        restored = SyntheticCandidateProtection(reopened)
+        assert await restored.tick()
+        assert restored.status == "PROTECTION_CONFIG_UNAVAILABLE"
+        advance(now, mono, 10)
+        assert await restored.tick()
+        assert restored.status == "EXIT_SETTLED"
+        assert len(calls) == 2 and len(reopened.closed_trades()) == 1
+    finally:
+        reopened.close()

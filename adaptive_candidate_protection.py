@@ -15,14 +15,19 @@ from adaptive_quote import CandidateQuoteRejected
 class SyntheticCandidateProtection:
     """Drive only the offline candidate seam. Entry decisions come from a separate caller."""
 
-    def __init__(self, runtime: AdaptivePaperRuntime, *, hard_loss_fraction: float):
+    def __init__(self, runtime: AdaptivePaperRuntime, *, hard_loss_fraction: float | None = None):
         if not runtime._candidate or runtime._protection_owner is not None:
             raise ValueError("A fresh, exclusively owned synthetic candidate runtime is required")
-        if not isfinite(hard_loss_fraction) or not 0 < hard_loss_fraction <= 1:
+        if hard_loss_fraction is None and not runtime._recovered_candidate:
+            raise ValueError("A synthetic hard stop is required")
+        if hard_loss_fraction is not None and (
+            not isfinite(hard_loss_fraction) or not 0 < hard_loss_fraction <= 1
+        ):
             raise ValueError("Invalid synthetic hard stop")
+        requested = Decimal(str(hard_loss_fraction)) if hard_loss_fraction is not None else None
+        self._hard_loss = runtime._candidate_hard_loss(requested)
         runtime._protection_owner = self
         self._runtime = runtime
-        self._hard_loss = Decimal(str(hard_loss_fraction))
         self._lock = asyncio.Lock()
         self._lifecycle = None
         self._market_started = None
@@ -84,6 +89,9 @@ class SyntheticCandidateProtection:
             await self._exit(request)
             return True
 
+        if self._hard_loss is None:
+            self._status("PROTECTION_CONFIG_UNAVAILABLE", degraded=True)
+            return True
         now = runtime._monotonic()
         if self._market_started is None or now - self._market_started >= 10:
             self._market_started = now

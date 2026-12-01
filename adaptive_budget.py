@@ -4,7 +4,7 @@ from collections import Counter, deque
 from datetime import timedelta, timezone
 from math import ceil, isfinite
 from threading import Lock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 
 ROLLING = {"jupiter": 8, "dexscreener": 8, "rugcheck": 1, "gecko": 1, "gemini": 1}
@@ -20,7 +20,7 @@ class AttemptDenied(ValueError):
 class CandidateBudget:
     """Single offline session with atomic rolling and session attempt limits."""
 
-    def __init__(self, clock, *, wall_clock=None, connection=None, lock=None):
+    def __init__(self, clock, *, wall_clock=None, connection=None, lock=None, resume=False):
         self._clock = clock
         self._started = clock()
         if not isfinite(self._started):
@@ -29,13 +29,25 @@ class CandidateBudget:
         self._lock = lock if lock is not None else Lock()
         self._connection = connection
         self._wall_clock = wall_clock
-        if connection is not None:
-            self._initialize_journal()
+        self._base_elapsed = 0.0
+        self._deadline_credit = 0.0
+        self._resume_utc = None
+        self._resume_clock_invalid = False
+        self._recorded_phase = "ENTRY"
+        self._sequence = 0
+        self.session_id = None
         self._window = deque()
         self._counts = Counter()
         self._blocked = {}
         self._halt_entries = False
         self._last_protection = {}
+        if resume:
+            if connection is None or wall_clock is None:
+                raise AttemptDenied("RECOVERY_CLOCK_OR_JOURNAL_MISSING")
+            with self._lock:
+                self._recover_journal()
+        elif connection is not None:
+            self._initialize_journal()
 
     def _utc(self):
         now = self._wall_clock()
@@ -59,45 +71,141 @@ class CandidateBudget:
             "protection BOOLEAN, backoff_seconds DOUBLE)"
         )
         self._connection.execute(
-            "INSERT INTO adaptive_candidate_session VALUES (?, ?, ?, ?)",
-            [str(uuid4()), start, start + timedelta(seconds=900), start + timedelta(seconds=960)],
+            "CREATE TABLE adaptive_candidate_journal_head ("
+            "session_id UUID PRIMARY KEY, profile VARCHAR NOT NULL, event_count INTEGER NOT NULL)"
         )
-        self._sequence = 0
+        self.session_id = uuid4()
+        self._connection.execute(
+            "INSERT INTO adaptive_candidate_session VALUES (?, ?, ?, ?)",
+            [str(self.session_id), start, start + timedelta(seconds=900), start + timedelta(seconds=960)],
+        )
+        self._connection.execute(
+            "INSERT INTO adaptive_candidate_journal_head VALUES (?, 'synthetic-205-v1', 0)",
+            [str(self.session_id)],
+        )
+
+    def _recover_journal(self):
+        sessions = self._connection.execute(
+            "SELECT session_id, started_at, entry_ends_at, shutdown_ends_at "
+            "FROM adaptive_candidate_session LIMIT 2"
+        ).fetchall()
+        if len(sessions) != 1:
+            raise AttemptDenied("INVALID_CANDIDATE_SESSION")
+        self.session_id, start, entry_end, end = sessions[0]
+        self._started_utc = self._last_utc = start
+        if not isinstance(self.session_id, UUID) or start is None or (
+            entry_end != start + timedelta(seconds=900) or end != start + timedelta(seconds=960)
+        ):
+            raise AttemptDenied("INVALID_CANDIDATE_SESSION")
+        journal = self._connection.execute(
+            "SELECT sequence, happened_at, elapsed_seconds, provider, protection, backoff_seconds "
+            "FROM adaptive_candidate_budget_events ORDER BY sequence LIMIT 4097"
+        ).fetchall()
+        head = self._connection.execute(
+            "SELECT session_id, profile, event_count FROM adaptive_candidate_journal_head LIMIT 2"
+        ).fetchall()
+        if len(journal) >= 4096 or head != [(self.session_id, "synthetic-205-v1", len(journal))]:
+            raise AttemptDenied("INVALID_CANDIDATE_JOURNAL_HEAD")
+        last_elapsed = 0.0
+        unpaired = Counter()
+        for sequence, utc, elapsed, provider, protection, backoff in journal:
+            if (
+                sequence != self._sequence or utc is None or elapsed is None or not isfinite(elapsed)
+                or elapsed < last_elapsed or utc < self._last_utc
+                or elapsed - last_elapsed > (utc - self._last_utc).total_seconds() + 2
+                or elapsed > (utc - start).total_seconds() + 2
+            ):
+                raise AttemptDenied("INVALID_CANDIDATE_JOURNAL_TIME")
+            self._last_utc, last_elapsed = utc, elapsed
+            self._sequence += 1
+            if provider == "clock" and protection is None and backoff is None:
+                continue
+            if provider not in ROLLING:
+                raise AttemptDenied("INVALID_CANDIDATE_JOURNAL_PROVIDER")
+            if type(protection) is bool and backoff is None:
+                self._check_attempt(provider, protection, elapsed)
+                self._apply_attempt(provider, protection, elapsed)
+                unpaired[provider] += 1
+            elif (
+                protection is None and backoff is not None and isfinite(backoff)
+                and backoff >= 0 and unpaired[provider] > 0
+            ):
+                unpaired[provider] -= 1
+                self._apply_backoff(provider, elapsed, backoff)
+            else:
+                raise AttemptDenied("INVALID_CANDIDATE_JOURNAL_EVENT")
+        now = self._utc()
+        if now < self._last_utc:
+            raise AttemptDenied("UTC_CLOCK_ROLLBACK")
+        # Give no rolling/cadence/backoff credit for time outside this process.
+        # UTC can shorten the session horizon, including after a forward jump.
+        self._base_elapsed = last_elapsed
+        self._deadline_credit = max(0, (now - start).total_seconds() - last_elapsed)
+        self._resume_utc = self._last_utc = now
+        self._record(last_elapsed, "clock")
 
     def _record(self, elapsed, provider, *, protection=None, backoff=None):
         if self._connection is not None:
-            self._connection.execute(
-                "INSERT INTO adaptive_candidate_budget_events VALUES (?, ?, ?, ?, ?, ?)",
-                [self._sequence, self._last_utc, elapsed, provider, protection, backoff],
-            )
+            self._connection.execute("BEGIN")
+            try:
+                updated = self._connection.execute(
+                    "UPDATE adaptive_candidate_journal_head SET event_count = event_count + 1 "
+                    "WHERE session_id = ? AND event_count = ? RETURNING event_count",
+                    [str(self.session_id), self._sequence],
+                ).fetchone()
+                if updated != (self._sequence + 1,):
+                    raise AttemptDenied("INVALID_CANDIDATE_JOURNAL_HEAD")
+                self._connection.execute(
+                    "INSERT INTO adaptive_candidate_budget_events VALUES (?, ?, ?, ?, ?, ?)",
+                    [self._sequence, self._last_utc, elapsed, provider, protection, backoff],
+                )
+                self._connection.execute("COMMIT")
+            except BaseException:
+                self._connection.execute("ROLLBACK")
+                raise
             self._sequence += 1
 
     def _elapsed(self):
+        if self._resume_clock_invalid:
+            raise AttemptDenied("RECOVERY_CLOCK_INVALID")
         now = self._clock()
         if not isfinite(now) or now < self._last:
+            self._resume_clock_invalid = self._resume_utc is not None
             raise AttemptDenied("INVALID_MONOTONIC_CLOCK")
         if self._connection is not None:
             utc = self._utc()
             if utc < self._last_utc:
+                self._resume_clock_invalid = self._resume_utc is not None
                 raise AttemptDenied("UTC_CLOCK_ROLLBACK")
+            if self._resume_utc is not None and abs(
+                (utc - self._resume_utc).total_seconds() - (now - self._started)
+            ) > 2:
+                self._resume_clock_invalid = True
+                raise AttemptDenied("UTC_CLOCK_DISCONTINUITY")
             self._last_utc = utc
         self._last = now
-        return now - self._started
+        return self._base_elapsed + (now - self._started)
 
     def _past_deadline(self, elapsed, deadline):
-        return elapsed >= deadline or (
+        return elapsed + self._deadline_credit >= deadline or (
             self._connection is not None
             and (self._last_utc - self._started_utc).total_seconds() >= deadline
         )
 
     def phase(self):
         with self._lock:
-            elapsed = self._elapsed()
-            if self._past_deadline(elapsed, 960):
-                return "ENDED"
-            if self._past_deadline(elapsed, 900):
-                return "SHUTDOWN"
-            return "ENTRY"
+            return self._checkpoint_phase(self._elapsed())
+
+    def _checkpoint_phase(self, elapsed):
+        phase = "ENTRY"
+        if self._past_deadline(elapsed, 960):
+            phase = "ENDED"
+        elif self._past_deadline(elapsed, 900):
+            phase = "SHUTDOWN"
+        if phase != self._recorded_phase:
+            self._record(elapsed, "clock")
+            self._recorded_phase = phase
+        return phase
 
     def backoff(self, provider, seconds):
         with self._lock:
@@ -105,14 +213,17 @@ class CandidateBudget:
             if provider not in ROLLING or not isfinite(seconds) or seconds < 0:
                 raise AttemptDenied("INVALID_BACKOFF")
             self._record(elapsed, provider, backoff=seconds)
-            self._blocked[provider] = max(self._blocked.get(provider, 0), elapsed + seconds)
-            self._halt_entries = True
+            self._apply_backoff(provider, elapsed, seconds)
+
+    def _apply_backoff(self, provider, elapsed, seconds):
+        self._blocked[provider] = max(self._blocked.get(provider, 0), elapsed + seconds)
+        self._halt_entries = True
 
     def require_entry_reserve(self):
         """Prove the adverse-phase reserve through the end of shutdown."""
         with self._lock:
             elapsed = self._elapsed()
-            if self._past_deadline(elapsed, 900) or self._halt_entries:
+            if self._checkpoint_phase(elapsed) != "ENTRY" or self._halt_entries:
                 raise AttemptDenied("ENTRY_HALTED")
             # Half-open [elapsed, 960): the first attempt can occur immediately.
             for provider, cadence in CADENCE.items():
@@ -124,28 +235,36 @@ class CandidateBudget:
         """Charge before I/O. A failed or cancelled request remains counted."""
         with self._lock:
             elapsed = self._elapsed()
-            allocation = RESERVED if protection else ORDINARY
-            if provider not in allocation or self._past_deadline(elapsed, 960 if protection else 900):
-                raise AttemptDenied("REQUEST_OUT_OF_SCOPE")
-            if not protection and self._halt_entries:
-                raise AttemptDenied("ENTRY_HALTED")
-            if elapsed < self._blocked.get(provider, 0):
-                raise AttemptDenied("PROVIDER_BACKOFF")
-            if protection and elapsed < self._last_protection.get(provider, -CADENCE[provider]) + CADENCE[provider]:
-                raise AttemptDenied("PROTECTION_CADENCE")
-            while self._window and elapsed - self._window[0][0] >= 60:
-                self._window.popleft()
-            if len(self._window) >= 19 or sum(self._counts.values()) >= 205:
-                raise AttemptDenied("GLOBAL_ATTEMPT_LIMIT")
-            key = provider, protection
-            if self._counts[key] >= allocation[provider]:
-                raise AttemptDenied("SESSION_ATTEMPT_LIMIT")
-            reserved_rolling = 60 // CADENCE[provider] if provider in CADENCE else 0
-            lane_cap = reserved_rolling if protection else ROLLING[provider] - reserved_rolling
-            if sum((source, lane) == key for _, source, lane in self._window) >= lane_cap:
-                raise AttemptDenied("ROLLING_ATTEMPT_LIMIT")
+            self._checkpoint_phase(elapsed)
+            self._check_attempt(provider, protection, elapsed)
             self._record(elapsed, provider, protection=protection)
-            self._counts[key] += 1
-            self._window.append((elapsed, provider, protection))
-            if protection:
-                self._last_protection[provider] = elapsed
+            self._apply_attempt(provider, protection, elapsed)
+
+    def _check_attempt(self, provider, protection, elapsed):
+        allocation = RESERVED if protection else ORDINARY
+        if provider not in allocation or self._past_deadline(elapsed, 960 if protection else 900):
+            raise AttemptDenied("REQUEST_OUT_OF_SCOPE")
+        if not protection and self._halt_entries:
+            raise AttemptDenied("ENTRY_HALTED")
+        if elapsed < self._blocked.get(provider, 0):
+            raise AttemptDenied("PROVIDER_BACKOFF")
+        if protection and elapsed < self._last_protection.get(provider, -CADENCE[provider]) + CADENCE[provider]:
+            raise AttemptDenied("PROTECTION_CADENCE")
+        while self._window and elapsed - self._window[0][0] >= 60:
+            self._window.popleft()
+        if len(self._window) >= 19 or sum(self._counts.values()) >= 205:
+            raise AttemptDenied("GLOBAL_ATTEMPT_LIMIT")
+        key = provider, protection
+        if self._counts[key] >= allocation[provider]:
+            raise AttemptDenied("SESSION_ATTEMPT_LIMIT")
+        reserved_rolling = 60 // CADENCE[provider] if provider in CADENCE else 0
+        lane_cap = reserved_rolling if protection else ROLLING[provider] - reserved_rolling
+        if sum((source, lane) == key for _, source, lane in self._window) >= lane_cap:
+            raise AttemptDenied("ROLLING_ATTEMPT_LIMIT")
+
+    def _apply_attempt(self, provider, protection, elapsed):
+        key = provider, protection
+        self._counts[key] += 1
+        self._window.append((elapsed, provider, protection))
+        if protection:
+            self._last_protection[provider] = elapsed

@@ -33,14 +33,15 @@ def utc_now_iso() -> str:
 class AgentDatabase:
     """Thread-safe DuckDB wrapper for solana-meme-agent."""
 
-    def __init__(self, db_path: str = "solana_meme_agent.duckdb", starting_sol: float = 0.7):
+    def __init__(self, db_path: str = "solana_meme_agent.duckdb", starting_sol: float = 0.7, *, initialize: bool = True):
         self.db_path = db_path
         self.starting_sol = starting_sol
         self._lock = threading.RLock()
         self._conn = duckdb.connect(db_path)
         configure_duckdb_connection(self._conn)
-        self._init_schema()
-        self._ensure_initial_state()
+        if initialize:
+            self._init_schema()
+            self._ensure_initial_state()
 
     def prune_bounded_tables(self, now: Optional[datetime] = None) -> None:
         """Prune expired cooldowns and bound high-frequency tables."""

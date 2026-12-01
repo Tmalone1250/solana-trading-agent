@@ -233,7 +233,9 @@ def test_journal_rejects_clock_rollback_and_wall_deadline():
         now[0] = NOW + timedelta(minutes=16)
         with pytest.raises(AttemptDenied, match="REQUEST_OUT_OF_SCOPE"):
             budget.charge("jupiter", protection=True)
-        assert db.execute("SELECT count(*) FROM adaptive_candidate_budget_events").fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM adaptive_candidate_budget_events WHERE protection IS NOT NULL"
+        ).fetchone() == (0,)
 
 
 @pytest.mark.asyncio
@@ -345,3 +347,83 @@ asyncio.run(fetch_candidate_quote(
             "SELECT sequence, provider, protection FROM adaptive_candidate_budget_events"
         ).fetchall() == [(0, "jupiter", False)]
         assert db.execute("SELECT count(*) FROM adaptive_candidate_session").fetchone() == (1,)
+        [session_id] = db.execute("SELECT session_id FROM adaptive_candidate_session").fetchone()
+        budget = CandidateBudget(lambda: 12345, wall_clock=lambda: NOW, connection=db, resume=True)
+        assert budget.session_id == session_id
+        assert budget._counts["jupiter", False] == 1
+
+
+def test_budget_recovery_does_not_age_attempts_during_downtime(tmp_path):
+    path = str(tmp_path / "budget.duckdb")
+    utc, ticks = [NOW], [10.]
+    with duckdb.connect(path) as db:
+        original = CandidateBudget(lambda: ticks[0], wall_clock=lambda: utc[0], connection=db)
+        session_id = original.session_id
+        for _ in range(4):
+            original.charge("jupiter")
+        original.charge("jupiter", protection=True)
+        original.charge("dexscreener")
+        original.backoff("dexscreener", 90)
+    utc[0] += timedelta(minutes=10)
+    ticks[0] = 12345.
+    with duckdb.connect(path) as db:
+        budget = CandidateBudget(lambda: ticks[0], wall_clock=lambda: utc[0], connection=db, resume=True)
+        assert budget.session_id == session_id
+        assert budget._counts["jupiter", False] == 4
+        with pytest.raises(AttemptDenied, match="ENTRY_HALTED"):
+            budget.require_entry_reserve()
+        with pytest.raises(AttemptDenied, match="PROVIDER_BACKOFF"):
+            budget.charge("dexscreener", protection=True)
+        with pytest.raises(AttemptDenied, match="PROTECTION_CADENCE"):
+            budget.charge("jupiter", protection=True)
+        ticks[0] += 15
+        utc[0] += timedelta(seconds=15)
+        budget.charge("jupiter", protection=True)
+        utc[0] += timedelta(seconds=30)
+        with pytest.raises(AttemptDenied, match="UTC_CLOCK_DISCONTINUITY"):
+            budget.phase()
+
+
+def test_recovery_preserves_recent_rolling_window_and_original_cutoff(tmp_path):
+    path = str(tmp_path / "budget.duckdb")
+    utc, ticks = [NOW], [0.]
+    with duckdb.connect(path) as db:
+        budget = CandidateBudget(lambda: ticks[0], wall_clock=lambda: utc[0], connection=db)
+        for _ in range(4):
+            budget.charge("jupiter")
+    utc[0] += timedelta(seconds=890)
+    with duckdb.connect(path) as db:
+        budget = CandidateBudget(lambda: ticks[0], wall_clock=lambda: utc[0], connection=db, resume=True)
+        with pytest.raises(AttemptDenied, match="ROLLING_ATTEMPT_LIMIT"):
+            budget.charge("jupiter")
+        ticks[0] += 10
+        utc[0] += timedelta(seconds=10)
+        with pytest.raises(AttemptDenied, match="ENTRY_HALTED"):
+            budget.require_entry_reserve()
+        assert budget.phase() == "SHUTDOWN"
+        ticks[0] += 60
+        utc[0] += timedelta(seconds=60)
+        assert budget.phase() == "ENDED"
+        with pytest.raises(AttemptDenied, match="REQUEST_OUT_OF_SCOPE"):
+            budget.charge("jupiter", protection=True)
+    utc[0] -= timedelta(seconds=1)
+    with duckdb.connect(path) as db:
+        with pytest.raises(AttemptDenied, match="UTC_CLOCK_ROLLBACK"):
+            CandidateBudget(lambda: 0, wall_clock=lambda: utc[0], connection=db, resume=True)
+
+
+@pytest.mark.parametrize(("mutation", "error"), [
+    ("DELETE FROM adaptive_candidate_budget_events", "INVALID_CANDIDATE_JOURNAL_HEAD"),
+    ("UPDATE adaptive_candidate_budget_events SET sequence = 2", "INVALID_CANDIDATE_JOURNAL_TIME"),
+    ("UPDATE adaptive_candidate_budget_events SET elapsed_seconds = 80", "INVALID_CANDIDATE_JOURNAL_TIME"),
+    ("UPDATE adaptive_candidate_budget_events SET provider = 'helius'", "INVALID_CANDIDATE_JOURNAL_PROVIDER"),
+    ("INSERT INTO adaptive_candidate_session SELECT uuid(), started_at, entry_ends_at, "
+     "shutdown_ends_at FROM adaptive_candidate_session", "INVALID_CANDIDATE_SESSION"),
+])
+def test_budget_recovery_rejects_inconsistent_journal(mutation, error):
+    with duckdb.connect() as db:
+        budget = CandidateBudget(lambda: 0, wall_clock=lambda: NOW, connection=db)
+        budget.charge("jupiter")
+        db.execute(mutation)
+        with pytest.raises(AttemptDenied, match=error):
+            CandidateBudget(lambda: 0, wall_clock=lambda: NOW, connection=db, resume=True)
