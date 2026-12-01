@@ -2,6 +2,7 @@ import asyncio
 from contextlib import closing
 import ctypes
 from datetime import timedelta
+from uuid import uuid4
 import json
 import ssl
 
@@ -79,14 +80,20 @@ def test_actual_and_fixture_credential_types_and_store_identities_do_not_mix(tmp
 @pytest.mark.parametrize("variant", ["ok", "redirect", "cancelled", "limited"])
 async def test_actual_https_factory_and_charged_request_offline_only(monkeypatch, variant):
     # Substitute trusted internals only within this test. Production has no override arguments.
-    monkeypatch.setattr(contracts, "_require_actual_activation", lambda: None)
+    now = utc_now()
+    grant = contracts.ActualSessionGrant(
+        uuid4(), uuid4(), "offline-plan", "offline-profile", "", "new",
+        now + timedelta(seconds=60), now + timedelta(seconds=960),
+    )
+    monkeypatch.setattr(contracts, "_require_actual_activation", lambda: grant)
     with pytest.raises(TypeError, match="SCOPED_PROVIDER_CREDENTIALS"):
         ActualContractTransport(KEYS)
-    now = utc_now()
     calls, closed, options = [], [], []
     started = asyncio.Event()
     with duckdb.connect() as conn:
-        budget = CandidateBudget(lambda: 0, wall_clock=lambda: now, connection=conn, profile=ACTUAL_PROFILE)
+        budget = CandidateBudget(
+            lambda: 0, wall_clock=lambda: now, connection=conn, profile=ACTUAL_PROFILE, session_id=grant.session_id,
+        )
 
         async def responder(request):
             calls.append(request)
@@ -116,6 +123,7 @@ async def test_actual_https_factory_and_charged_request_offline_only(monkeypatch
 
         monkeypatch.setattr(contracts.httpx, "AsyncHTTPTransport", create_network_boundary)
         actual = ActualContractTransport(OFFLINE_CREDENTIALS)
+        actual._bind_owned_budget(budget)
         dispatch = actual.request(budget, lambda: now, "token_search", params={"query": MINT})
         if variant == "redirect":
             with pytest.raises(contracts.FixtureTransportRejected, match="REDIRECT_DENIED"):

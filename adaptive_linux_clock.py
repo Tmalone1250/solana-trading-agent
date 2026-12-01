@@ -9,6 +9,7 @@ from time import monotonic
 from adaptive_mint_evidence import ClockEvidence
 
 _TIME_OK = 0
+MAX_KERNEL_CLOCK_ERROR_US = 250_000  # Candidate policy pending 4C ratification.
 _UNCERTAIN_FLAGS = 0x0010 | 0x0020 | 0x0040 | 0x1000  # Leap insertion/deletion, unsynced, clock error.
 
 
@@ -36,8 +37,8 @@ class KernelClockStatus:
         return (
             self.state == _TIME_OK and self.flags is not None and self.flags >= 0
             and not self.flags & _UNCERTAIN_FLAGS
-            and self.maximum_error_us is not None and self.maximum_error_us >= 0
-            and self.estimated_error_us is not None and self.estimated_error_us >= 0
+            and self.maximum_error_us is not None and 0 <= self.maximum_error_us <= MAX_KERNEL_CLOCK_ERROR_US
+            and self.estimated_error_us is not None and 0 <= self.estimated_error_us <= MAX_KERNEL_CLOCK_ERROR_US
         )
 
 

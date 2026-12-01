@@ -11,7 +11,7 @@ import sqlite3
 import stat
 from uuid import UUID, uuid4
 
-from adaptive_budget import EVIDENCE_BUDGETS, EVIDENCE_PROFILE
+from adaptive_budget import ACTUAL_PROFILE, EVIDENCE_BUDGETS, EVIDENCE_PROFILE
 from adaptive_mint_evidence import ORIGIN
 from state import is_valid_pool_address
 
@@ -156,6 +156,25 @@ class AdverseStore:
         journal = Path(f"{self.path}-journal")
         if os.path.lexists(journal):
             _owned(journal)
+
+    def claim_actual_session(self, session_id):
+        """Burn a new-session authorization before the session directory is created."""
+        if self._expected[1] != ACTUAL_PROFILE or type(session_id) is not UUID or not session_id.int:
+            raise SafetyStoreRejected("ACTUAL_SESSION_CLAIM_INVALID")
+        self.ready_floor()
+        try:
+            fd = os.open(
+                f".session-{session_id}.claimed",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                dir_fd=self._fd,
+            )
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.fsync(self._fd)
+        except OSError:
+            raise SafetyStoreRejected("ACTUAL_SESSION_CLAIM_FAILED") from None
 
     def close(self):
         try:

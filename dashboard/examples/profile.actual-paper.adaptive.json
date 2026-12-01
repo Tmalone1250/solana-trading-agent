@@ -1,0 +1,21 @@
+{
+  "execution_mode": "paper",
+  "quote_policy": "metis_candidate",
+  "starting_sol": 3.0,
+  "trade_sol": 0.1,
+  "max_positions": 1,
+  "max_exposure_sol": 1.0,
+  "min_cash_sol": 0.5,
+  "tx_fee_sol": 0.00001,
+  "daily_loss_fraction": 0.1,
+  "approval_age_seconds": 15.0,
+  "price_age_seconds": 15.0,
+  "safety_age_seconds": 60.0,
+  "quote_age_seconds": 5.0,
+  "max_entry_drift_pct": 1.0,
+  "max_negative_entry_drift_pct": 1.0,
+  "max_worst_case_drift_pct": 1.5,
+  "max_impact_pct": 1.0,
+  "max_slippage_bps": 50,
+  "min_block_headroom": 5
+}

@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 from inspect import iscoroutinefunction
 import json
@@ -156,7 +157,21 @@ class ActualActivationDenied(ValueError):
     """Actual HTTPS requires a separate reviewed code change and operator authorization."""
 
 
-def _require_actual_activation():
+@dataclass(frozen=True)
+class ActualSessionGrant:
+    """Identity a separately reviewed source change must supply for exactly one session."""
+
+    owner: UUID
+    session_id: UUID
+    plan_digest: str
+    profile_digest: str
+    session_db: str
+    startup: str
+    start_before: datetime
+    stop_at: datetime
+
+
+def _require_actual_activation() -> ActualSessionGrant:
     # No flag, injected capability, environment setting or credential unlocks this build.
     raise ActualActivationDenied("ACTUAL_PAPER_ACTIVATION_DISABLED")
 
@@ -187,7 +202,12 @@ class _FixedContractTransport:
         body=None, request_id=None, account_request_id=None,
     ):
         if type(self) is ActualContractTransport:
-            _require_actual_activation()
+            grant = _require_actual_activation()
+            if (
+                type(grant) is not ActualSessionGrant or budget is not self._owned_budget
+                or budget.session_id != grant.session_id or clock() >= grant.stop_at
+            ):
+                raise ActualActivationDenied("ACTUAL_SESSION_GRANT_MISMATCH")
             profile = ACTUAL_PROFILE
         elif type(self) is FixtureContractTransport:
             profile = EVIDENCE_PROFILE
@@ -242,34 +262,43 @@ class _FixedContractTransport:
         response_limit = 2_000_000 if endpoint == "rpc" else 128 * 1024
         deadline = asyncio.get_running_loop().time() + 3
         try:
-            async with asyncio.timeout_at(deadline):
-                async with self._client() as client, client.stream(
-                    method, url, params=params or None, headers=headers, content=body,
-                ) as response:
-                    if response.status_code == 429:
-                        wait = retry_seconds(response.headers.get("Retry-After"), clock())
-                        budget.backoff(provider, wait)
-                        raise FixtureTransportRejected("FIXTURE_RATE_LIMITED")
-                    if 300 <= response.status_code < 400:
-                        raise FixtureTransportRejected("FIXTURE_REDIRECT_DENIED")
-                    if response.status_code != 200:
-                        raise FixtureTransportRejected("FIXTURE_HTTP_UNAVAILABLE")
-                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                        raise FixtureTransportRejected("FIXTURE_CONTENT_ENCODING_UNSUPPORTED")
-                    received = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(received) + len(chunk) > response_limit:
-                            raise FixtureTransportRejected("FIXTURE_BODY_LIMIT")
-                        received.extend(chunk)
-                    result = _decode(received)
-                    if asyncio.get_running_loop().time() >= deadline:
-                        raise FixtureTransportRejected("FIXTURE_TIMEOUT")
-                    if endpoint == "rpc" and decoded["method"] == "getAccountInfo":
-                        self._remember_context(result, budget.session_id, request_id)
-                    return result
+            async with asyncio.timeout_at(deadline) as timeout:
+                async with self._client() as client:
+                    remaining = budget.require_dispatch(protection=protection)
+                    if type(self) is ActualContractTransport:
+                        grant_remaining = (grant.stop_at - clock()).total_seconds()
+                        if grant_remaining <= 0:
+                            raise ActualActivationDenied("ACTUAL_SESSION_GRANT_EXPIRED")
+                        remaining = min(remaining, grant_remaining)
+                    deadline = min(deadline, asyncio.get_running_loop().time() + remaining)
+                    timeout.reschedule(deadline)
+                    async with client.stream(
+                        method, url, params=params or None, headers=headers, content=body,
+                    ) as response:
+                        if response.status_code == 429:
+                            wait = retry_seconds(response.headers.get("Retry-After"), clock())
+                            budget.backoff(provider, wait)
+                            raise FixtureTransportRejected("FIXTURE_RATE_LIMITED")
+                        if 300 <= response.status_code < 400:
+                            raise FixtureTransportRejected("FIXTURE_REDIRECT_DENIED")
+                        if response.status_code != 200:
+                            raise FixtureTransportRejected("FIXTURE_HTTP_UNAVAILABLE")
+                        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                            raise FixtureTransportRejected("FIXTURE_CONTENT_ENCODING_UNSUPPORTED")
+                        received = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            if len(received) + len(chunk) > response_limit:
+                                raise FixtureTransportRejected("FIXTURE_BODY_LIMIT")
+                            received.extend(chunk)
+                        result = _decode(received)
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise FixtureTransportRejected("FIXTURE_TIMEOUT")
+                        if endpoint == "rpc" and decoded["method"] == "getAccountInfo":
+                            self._remember_context(result, budget.session_id, request_id)
+                        return result
         except (TimeoutError, httpx.TimeoutException):
             raise FixtureTransportRejected("FIXTURE_TIMEOUT") from None
-        except (FixtureTransportRejected, AttemptDenied):
+        except (ActualActivationDenied, FixtureTransportRejected, AttemptDenied):
             raise
         except Exception:
             raise FixtureTransportRejected("FIXTURE_TRANSPORT_UNAVAILABLE") from None
@@ -305,6 +334,13 @@ class ActualContractTransport(_FixedContractTransport):
         if type(credentials) is not ActualProviderCredentials:
             raise TypeError("SCOPED_PROVIDER_CREDENTIALS_REQUIRED")
         super().__init__(credentials)
+        self._owned_budget = None
+
+    def _bind_owned_budget(self, budget):
+        grant = _require_actual_activation()
+        if self._owned_budget is not None or budget.profile != ACTUAL_PROFILE or budget.session_id != grant.session_id:
+            raise ActualActivationDenied("ACTUAL_SESSION_BUDGET_MISMATCH")
+        self._owned_budget = budget
 
     def _client(self):
         _require_actual_activation()

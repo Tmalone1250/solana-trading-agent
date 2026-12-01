@@ -27,9 +27,11 @@ class AttemptDenied(ValueError):
 class CandidateBudget:
     """Single offline session with atomic rolling and session attempt limits."""
 
-    def __init__(self, clock, *, wall_clock=None, connection=None, lock=None, resume=False, profile=SYNTHETIC_PROFILE):
+    def __init__(self, clock, *, wall_clock=None, connection=None, lock=None, resume=False, profile=SYNTHETIC_PROFILE, session_id=None):
         if profile not in (SYNTHETIC_PROFILE, *EVIDENCE_BUDGETS):
             raise AttemptDenied("UNKNOWN_BUDGET_PROFILE")
+        if session_id is not None and (profile != ACTUAL_PROFILE or type(session_id) is not UUID or not session_id.int):
+            raise AttemptDenied("INVALID_PLANNED_SESSION_ID")
         if profile in EVIDENCE_BUDGETS and (connection is None or wall_clock is None):
             raise AttemptDenied("EVIDENCE_BUDGET_REQUIRES_JOURNAL")
         self._profile = profile
@@ -49,7 +51,7 @@ class CandidateBudget:
         self._resume_clock_invalid = False
         self._recorded_phase = "ENTRY"
         self._sequence = 0
-        self.session_id = None
+        self.session_id = session_id
         self._window = deque()
         self._counts = Counter()
         self._blocked = {}
@@ -88,7 +90,7 @@ class CandidateBudget:
             "CREATE TABLE adaptive_candidate_journal_head ("
             "session_id UUID PRIMARY KEY, profile VARCHAR NOT NULL, event_count INTEGER NOT NULL)"
         )
-        self.session_id = uuid4()
+        self.session_id = self.session_id or uuid4()
         self._connection.execute(
             "INSERT INTO adaptive_candidate_session VALUES (?, ?, ?, ?)",
             [str(self.session_id), start, start + timedelta(seconds=900), start + timedelta(seconds=960)],
@@ -105,7 +107,10 @@ class CandidateBudget:
         ).fetchall()
         if len(sessions) != 1:
             raise AttemptDenied("INVALID_CANDIDATE_SESSION")
+        expected_session_id = self.session_id
         self.session_id, start, entry_end, end = sessions[0]
+        if expected_session_id is not None and self.session_id != expected_session_id:
+            raise AttemptDenied("RECOVERY_SESSION_ID_MISMATCH")
         self._started_utc = self._last_utc = start
         if not isinstance(self.session_id, UUID) or start is None or (
             entry_end != start + timedelta(seconds=900) or end != start + timedelta(seconds=960)
@@ -277,6 +282,25 @@ class CandidateBudget:
     def _apply_backoff(self, provider, elapsed, seconds):
         self._blocked[provider] = max(self._blocked.get(provider, 0), elapsed + seconds)
         self._halt_entries = True
+
+    def halt_entries(self):
+        """Stop ordinary I/O immediately. Resumed sessions are already exit-only."""
+        with self._lock:
+            self._halt_entries = True
+
+    def require_dispatch(self, *, protection):
+        """Recheck cutoff after the durable charge and client preparation."""
+        with self._lock:
+            elapsed = self._elapsed()
+            cutoff = 960 if protection else 900
+            if self._past_deadline(elapsed, cutoff):
+                raise AttemptDenied("REQUEST_CUTOFF")
+            if not protection and self._halt_entries:
+                raise AttemptDenied("ENTRY_HALTED")
+            used = elapsed + self._deadline_credit
+            if self._connection is not None:
+                used = max(used, (self._last_utc - self._started_utc).total_seconds())
+            return cutoff - used
 
     def require_entry_reserve(self):
         """Prove the adverse-phase reserve through the end of shutdown."""

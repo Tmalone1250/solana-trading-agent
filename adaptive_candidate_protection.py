@@ -38,23 +38,30 @@ class SyntheticCandidateProtection:
         self.status = status
         self._runtime._protection_degraded = degraded
 
-    async def run(self):
+    async def run(self, stop=None):
         """Evaluate on a five-second local cadence until the fixed shutdown deadline."""
         loop = asyncio.get_running_loop()
         try:
             while True:
                 next_tick = loop.time() + 5
-                if not await self.tick():
+                drain = stop is not None and stop.is_set()
+                if not await self.tick(drain=drain):
                     return
-                await asyncio.sleep(max(0, next_tick - loop.time()))
+                if stop is not None and not drain:
+                    try:
+                        await asyncio.wait_for(stop.wait(), max(0, next_tick - loop.time()))
+                    except TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(max(0, next_tick - loop.time()))
         finally:
             self._runtime._protection_degraded = True
 
-    async def tick(self):
+    async def tick(self, *, drain=False):
         """Evaluate one position, retaining unfilled exit intents for a fresh retry."""
         async with self._lock:
             try:
-                return await self._tick()
+                return await self._tick(drain=drain)
             except AttemptDenied:
                 self._status("CLOCK_UNAVAILABLE", degraded=True)
                 return False
@@ -62,7 +69,7 @@ class SyntheticCandidateProtection:
                 self._status("PROTECTION_INTERRUPTED", degraded=True)
                 raise
 
-    async def _tick(self):
+    async def _tick(self, *, drain):
         runtime = self._runtime
         runtime._reconcile_candidate_exit()
         positions = runtime.portfolio()["chart_positions"]
@@ -71,8 +78,8 @@ class SyntheticCandidateProtection:
             self._status("UNRESOLVED_AT_SHUTDOWN" if positions else "ENDED", degraded=True)
             return False
         if not positions:
-            self._status("IDLE" if phase == "ENTRY" else "SHUTDOWN")
-            return True
+            self._status("DRAINED" if drain else "IDLE" if phase == "ENTRY" else "SHUTDOWN")
+            return not drain
         if len(positions) != 1:
             self._status("UNEXPECTED_EXPOSURE", degraded=True)
             return False
@@ -83,11 +90,11 @@ class SyntheticCandidateProtection:
             self._lifecycle = lifecycle
             self._market_started = self._market = None
 
-        trigger = "SESSION_SHUTDOWN" if phase == "SHUTDOWN" else None
+        trigger = "SESSION_SHUTDOWN" if drain or phase == "SHUTDOWN" else None
         request = runtime._protection_request(lifecycle, trigger)
         if request is not None:
             await self._exit(request)
-            return True
+            return not (drain and self.status == "EXIT_SETTLED")
 
         if self._hard_loss is None:
             self._status("PROTECTION_CONFIG_UNAVAILABLE", degraded=True)

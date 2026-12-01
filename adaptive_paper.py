@@ -221,6 +221,7 @@ class AdaptivePaperRuntime:
     _budget_profile = SYNTHETIC_PROFILE
     _evidence_safety = None
     _contract_fixture = None
+    _planned_session_id = None
 
     def __init__(
         self, config_path: Path, db_path: Path, *, handler, resume: bool = False,
@@ -255,7 +256,8 @@ class AdaptivePaperRuntime:
             self._candidate_budget = (
                 CandidateBudget(self._monotonic, wall_clock=self._clock,
                                 connection=self._db._conn, lock=self._db._lock,
-                                resume=self._recovered_candidate, profile=self._budget_profile)
+                                resume=self._recovered_candidate, profile=self._budget_profile,
+                                session_id=self._planned_session_id)
                 if self._candidate else None
             )
             if self._recovered_candidate:
@@ -1275,8 +1277,21 @@ class ActualPaperRuntime(EvidencePaperRuntime):
 
     _budget_profile = ACTUAL_PROFILE
 
-    def __init__(self, config_path, db_path, *, credentials, safety_directory, owner, min_liquidity_usd, resume=False):
-        _require_actual_activation()
+    def __init__(
+        self, config_path, db_path, *, credentials, safety_directory, owner, min_liquidity_usd,
+        resume=False, plan=None,
+    ):
+        grant = _require_actual_activation()
+        from adaptive_actual_paper import ActualPaperPlan, _match_grant
+
+        if type(plan) is not ActualPaperPlan or (
+            (config_path, db_path, safety_directory, owner, min_liquidity_usd, resume)
+            != (plan.profile_path, plan.session_db, plan.safety_directory, plan.owner,
+                plan.runner_policy.min_liquidity_usd, plan.startup == "exit-only")
+        ):
+            raise AdaptiveRejected("ACTUAL_SESSION_GRANT_MISMATCH")
+        _match_grant(plan, grant, utc_now())
+        self._planned_session_id = grant.session_id
         self._kernel_clock = LinuxPaperClock()
         self._contract_fixture = ActualContractTransport(credentials)
 
@@ -1288,6 +1303,25 @@ class ActualPaperRuntime(EvidencePaperRuntime):
             monotonic_clock=self._kernel_clock.monotonic, clock_synchronized=self._kernel_clock.evidence,
             safety_directory=safety_directory, owner=owner, min_liquidity_usd=min_liquidity_usd, resume=resume,
         )
+
+        try:
+            if self._candidate_budget.status_snapshot()["shutdown_ends_at"] > grant.stop_at:
+                raise AdaptiveRejected("ACTUAL_SESSION_HORIZON_MISMATCH")
+            self._contract_fixture._bind_owned_budget(self._candidate_budget)
+        except BaseException:
+            self.close()
+            raise
+
+    def _own_directory(self, db_path, resume):
+        if not resume:
+            self._safety_store.claim_actual_session(self._planned_session_id)
+        return super()._own_directory(db_path, resume)
+
+    def _check_runtime_profile(self):
+        super()._check_runtime_profile()
+        grant = _require_actual_activation()
+        if sha256(self.profile.model_dump_json().encode()).hexdigest() != grant.profile_digest:
+            raise AdaptiveRejected("ACTUAL_PROFILE_GRANT_MISMATCH")
 
     def _clock_sampler(self, _):
         return self._kernel_clock.evidence

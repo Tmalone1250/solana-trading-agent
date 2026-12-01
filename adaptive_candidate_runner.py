@@ -83,10 +83,13 @@ class _CandidateRunner:
     async def run(self):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self.protection.run())
-            if not self.runtime._recovered_candidate:
-                while self.runtime._candidate_budget.phase() == "ENTRY":
-                    await self.entry_once()
-                    await asyncio.sleep(min(self.policy.discovery_interval, self.policy.retry_interval))
+            await self.run_entries()
+
+    async def run_entries(self):
+        if not self.runtime._recovered_candidate:
+            while self.runtime._candidate_budget.phase() == "ENTRY":
+                await self.entry_once()
+                await asyncio.sleep(min(self.policy.discovery_interval, self.policy.retry_interval))
 
     def _event(self, status, mint=None, *, reason=None):
         row = self.candidates.get(mint)

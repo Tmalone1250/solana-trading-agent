@@ -1,14 +1,23 @@
 """Read-only preflight and hard-disabled entry point for actual-market paper."""
 
 import argparse
+import asyncio
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import signal
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
-from adaptive_contract_transport import ActualActivationDenied, _require_actual_activation
+from adaptive_contract_transport import ActualActivationDenied, ActualSessionGrant, _require_actual_activation
+from adaptive_candidate_runner import EvidenceCandidateRunner
+from adaptive_linux_clock import LinuxPaperClock
 from adaptive_paper import ActualPaperRuntime, load_adaptive_profile
+from adaptive_paper_credentials import load_actual_credentials
 from adaptive_runner import RunnerPolicy
 
 
@@ -18,6 +27,7 @@ class ActualPaperPlan(BaseModel):
     mode: Literal["paper"]
     startup: Literal["new", "exit-only"]
     owner: UUID
+    session_id: UUID | None = None
     safety_directory: Path
     profile_path: Path
     session_db: Path
@@ -54,17 +64,140 @@ class ActualPaperPlan(BaseModel):
         return profile
 
 
+def _sha(model):
+    return sha256(model.model_dump_json().encode()).hexdigest()
+
+
+def _load_plan(path):
+    if (
+        not path.is_absolute() or path.resolve() != path or not path.is_file()
+        or not path.name.endswith(".actual-paper.json") or path.stat().st_size > 32_768
+    ):
+        raise ValueError("ACTUAL_PAPER_PLAN_PATH_INVALID")
+    return ActualPaperPlan.model_validate_json(path.read_bytes())
+
+
+def _match_grant(plan, grant, now):
+    if (
+        type(grant) is not ActualSessionGrant or plan.session_id is None
+        or not plan.session_id.int or plan.session_id == plan.owner
+        or plan.owner != grant.owner or plan.session_id != grant.session_id
+        or str(plan.session_db) != grant.session_db or plan.startup != grant.startup
+        or _sha(plan) != grant.plan_digest or now >= grant.start_before or now >= grant.stop_at
+        or (plan.startup == "new" and (grant.stop_at - now).total_seconds() <= 960)
+        or _sha(plan.preflight()) != grant.profile_digest
+    ):
+        raise ActualActivationDenied("ACTUAL_SESSION_GRANT_MISMATCH")
+
+
 def prepare_runtime(plan, credentials):
-    """Future launcher composition. Credentials are explicit and held in memory."""
-    _require_actual_activation()
+    """Create the exact reviewed session only after the hard authorization boundary."""
+    grant = _require_actual_activation()
     if type(plan) is not ActualPaperPlan:
         raise ValueError("ACTUAL_PAPER_PLAN_REQUIRED")
-    plan.preflight()
+    _match_grant(plan, grant, datetime.now(timezone.utc))
     return ActualPaperRuntime(
         plan.profile_path, plan.session_db, credentials=credentials,
         safety_directory=plan.safety_directory, owner=plan.owner,
         min_liquidity_usd=plan.runner_policy.min_liquidity_usd, resume=plan.startup == "exit-only",
+        plan=plan,
     )
+
+
+@dataclass(frozen=True)
+class SessionOutcome:
+    status: str
+    cash_sol: float
+    closed_lifecycles: int
+    unresolved_exposure: bool
+    pending_exit: bool
+
+
+def _preserve_intent(runtime):
+    runtime._reconcile_candidate_exit()
+    positions = runtime.portfolio()["chart_positions"]
+    if len(positions) == 1:
+        runtime._protection_request(UUID(positions[0]["lifecycle_id"]), "SESSION_SHUTDOWN")
+    return bool(positions)
+
+
+async def _supervise(runtime, runner, stop):
+    budget = runtime._candidate_budget
+    if runtime._recovered_candidate or stop.is_set():
+        budget.halt_entries()
+        stop.set()
+
+    protection = asyncio.create_task(runner.protection.run(stop))
+    entry = None if stop.is_set() else asyncio.create_task(runner.run_entries())
+    waiter = asyncio.create_task(stop.wait())
+    tasks = {protection, waiter}
+    if entry is not None:
+        tasks.add(entry)
+    failed = False
+    try:
+        while protection in tasks:
+            completed, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if entry in completed and not entry.cancelled() and entry.exception() is not None:
+                failed = True
+                stop.set()
+            if stop.is_set() or protection in completed:
+                budget.halt_entries()
+                if entry in tasks:
+                    entry.cancel()
+            if protection in completed and not protection.cancelled() and protection.exception() is not None:
+                failed = True
+    finally:
+        budget.halt_entries()
+        for task in (entry, protection, waiter):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(*(task for task in (entry, protection, waiter) if task is not None),
+                             return_exceptions=True)
+        unresolved = _preserve_intent(runtime)
+    failed = failed or runner.protection.status in ("CLOCK_UNAVAILABLE", "UNEXPECTED_EXPOSURE", "PROTECTION_INTERRUPTED")
+    return SessionOutcome(
+        "UNRESOLVED" if unresolved else "FAILED" if failed else "DRAINED" if stop.is_set() else "COMPLETED",
+        runtime.portfolio()["sol_balance"],
+        len(runtime.closed_trades()),
+        unresolved,
+        runtime._pending_candidate_exit() is not None,
+    )
+
+
+async def _run_owned(plan, open_runtime, *, stop=None, install_signals=True):
+    """Shared orchestration. No socket or telemetry listener is created here."""
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event() if stop is None else stop
+    runtime = None
+    previous = {}
+
+    def request_stop():
+        if runtime is not None:
+            runtime._candidate_budget.halt_entries()
+        stop.set()
+
+    try:
+        if install_signals:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                handler = signal.getsignal(sig)
+                loop.add_signal_handler(sig, request_stop)
+                previous[sig] = handler
+        runtime = open_runtime(plan)
+        try:
+            await asyncio.sleep(0)
+            runner = EvidenceCandidateRunner(runtime, policy=plan.runner_policy)
+        except BaseException:
+            _preserve_intent(runtime)
+            raise
+        return await _supervise(runtime, runner, stop)
+    finally:
+        try:
+            if runtime is not None:
+                runtime.close()
+        finally:
+            for sig, handler in previous.items():
+                loop.remove_signal_handler(sig)
+                signal.signal(sig, handler)
 
 
 def main(argv=None):
@@ -72,24 +205,40 @@ def main(argv=None):
     command = parser.add_mutually_exclusive_group(required=True)
     command.add_argument("--check-config", metavar="ABSOLUTE_PLAN_JSON", type=Path)
     command.add_argument("--start", metavar="ABSOLUTE_PLAN_JSON", type=Path)
+    parser.add_argument("--credentials-file", type=Path)
+    parser.add_argument("--session-mode", choices=("new", "exit-only"))
     args = parser.parse_args(argv)
     try:
-        if args.start is not None:
-            _require_actual_activation()
-        path = args.check_config
-        if (
-            not path.is_absolute() or path.resolve() != path or not path.is_file()
-            or not path.name.endswith(".actual-paper.json") or path.stat().st_size > 32_768
-        ):
-            raise ValueError("ACTUAL_PAPER_PLAN_PATH_INVALID")
-        ActualPaperPlan.model_validate_json(path.read_bytes()).preflight()
+        if args.start is None:
+            if args.credentials_file is not None or args.session_mode is not None:
+                raise ValueError("STRUCTURAL_PREFLIGHT_ONLY")
+            _load_plan(args.check_config).preflight()
+            print("ACTUAL_PAPER_CONFIG_STRUCTURE_VALID; ACTIVATION_DISABLED")
+            return 0
+
+        # This must precede every plan read, key read, DB open and task start.
+        grant = _require_actual_activation()
+        if args.credentials_file is None or args.session_mode is None:
+            raise ValueError("EXPLICIT_SESSION_MODE_AND_CREDENTIAL_FILE_REQUIRED")
+        plan = _load_plan(args.start)
+        if plan.startup != args.session_mode:
+            raise ValueError("SESSION_MODE_MISMATCH")
+        _match_grant(plan, grant, datetime.now(timezone.utc))
+        if plan.startup == "new":
+            LinuxPaperClock().evidence().validate()
+        outcome = asyncio.run(_run_owned(
+            plan, lambda current: prepare_runtime(current, load_actual_credentials(args.credentials_file)),
+        ))
     except ActualActivationDenied:
-        parser.exit(2, "ACTUAL_PAPER_ACTIVATION_DISABLED\n")
-    except (OSError, ValueError, ValidationError):
-        parser.exit(2, "ACTUAL_PAPER_CONFIG_PREFLIGHT_FAILED\n")
-    print("ACTUAL_PAPER_CONFIG_STRUCTURE_VALID; ACTIVATION_DISABLED")
-    return 0
+        parser.exit(2, "ACTUAL_PAPER_ACTIVATION_DISABLED_OR_UNAUTHORIZED\n")
+    except Exception:
+        parser.exit(2, "ACTUAL_PAPER_PREFLIGHT_OR_SESSION_FAILED\n")
+    print(json.dumps(asdict(outcome)))
+    return 1 if outcome.status in ("UNRESOLVED", "FAILED") else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Keep one canonical plan class when the launcher is invoked with -m.
+    from adaptive_actual_paper import main as cli_main
+
+    raise SystemExit(cli_main())
