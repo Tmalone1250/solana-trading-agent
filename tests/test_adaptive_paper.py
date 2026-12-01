@@ -502,3 +502,36 @@ async def test_rechecks_reserved_cash_after_exit_fee_consumes_cash(setup):
         await task
     assert runtime.portfolio()["chart_positions"] == []
     assert runtime.portfolio()["sol_balance"] == pytest.approx(0.600000001, abs=1e-10)
+
+
+@pytest.mark.asyncio
+async def test_candidate_profile_integration_disables_settlement(setup):
+    _, start = setup
+    runtime, provider = start(quote_policy="metis_candidate")
+    provider.quote_overrides = {
+        "swapMode": "ExactIn", "lastValidBlockHeight": 200, "slippageBps": 0,
+        "feeBps": 0, "platformFee": {"feeBps": 0}, "feeMint": SOL_MINT,
+        "routePlan": [{"bps": 10_000, "percent": 100, "swapInfo": {
+            "ammKey": address(77), "inputMint": SOL_MINT, "outputMint": MINT,
+            "inAmount": str(BUY_ATOMS), "outAmount": str(TOKENS),
+        }}],
+    }
+    # MockProvider supplies a height for strict receipts. The candidate seam requires
+    # quote-only evidence, so this injected provider removes that field for this check.
+    async def no_taker_response(request):
+        response = await provider(request)
+        quote = response.json()
+        del quote["lastValidBlockHeight"]
+        return httpx.Response(200, json=quote)
+
+    runtime._transport = httpx.MockTransport(no_taker_response)
+    evidence = approval()
+    runtime.approve(evidence)
+    order = runtime._validate_approval(runtime._approvals[MINT], runtime._clock())
+    receipt = await runtime.inspect_candidate_quote(order)
+    assert receipt.quoted_output == TOKENS
+    assert all(leg.amm != order.pair_address for leg in receipt.legs)
+    with pytest.raises(AdaptiveRejected, match="CANDIDATE_SETTLEMENT_DISABLED"):
+        await runtime.execute(buy(evidence))
+    assert len(provider.calls) == 1
+    assert runtime.portfolio()["sol_balance"] == 3.0

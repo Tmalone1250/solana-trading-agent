@@ -12,6 +12,7 @@ from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -21,6 +22,9 @@ from pydantic import (
     PositiveInt, StringConstraints, model_validator,
 )
 
+from adaptive_budget import CandidateBudget
+from adaptive_quote_transport import fetch_candidate_quote
+from adaptive_quote import CandidateQuote, validate_metis_candidate
 from config import LAMPORTS_PER_SOL, SOL_MINT, AgentConfig
 from breakout_ignition import normalize_and_filter_candles
 from db import AgentDatabase, utc_now
@@ -59,6 +63,7 @@ class AdaptivePaperProfile(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     execution_mode: Literal["paper"]
+    quote_policy: Literal["strict", "metis_candidate"] = "strict"
     starting_sol: Positive = 3.0
     trade_sol: Positive = 0.1
     max_positions: PositiveInt = 10
@@ -197,11 +202,17 @@ class _Approval:
 class AdaptivePaperRuntime:
     """Single-owner offline seam. All transport calls go through the injected mock handler."""
 
-    def __init__(self, config_path: Path, db_path: Path, *, handler, resume: bool = False, clock=None):
+    def __init__(self, config_path: Path, db_path: Path, *, handler, resume: bool = False, clock=None, monotonic_clock=monotonic):
         self._clock = clock or (lambda: utc_now())
+        self._monotonic = monotonic_clock
         self.profile = load_adaptive_profile(config_path, db_path, resume=resume)
         if not callable(handler):
             raise TypeError("An offline HTTP handler is required")
+        if self.profile.quote_policy == "metis_candidate" and resume:
+            raise AdaptiveRejected("CANDIDATE_RESUME_DISABLED")
+        self._candidate_budget = (
+            CandidateBudget(self._monotonic) if self.profile.quote_policy == "metis_candidate" else None
+        )
         self._config = self.profile.execution_checks()
         self._transport = httpx.MockTransport(handler)
         self._approvals: dict[str, _Approval] = {}
@@ -227,7 +238,9 @@ class AdaptivePaperRuntime:
 
     def _open_database(self, db_path: Path, resume: bool) -> AgentDatabase:
         marker = db_path.parent / ".chibi-adaptive-paper"
-        digest = sha256(self.profile.model_dump_json().encode()).hexdigest()
+        # Preserve ownership markers for strict-mode databases created before policy selection.
+        omitted = {"quote_policy"} if self.profile.quote_policy == "strict" else None
+        digest = sha256(self.profile.model_dump_json(exclude=omitted).encode()).hexdigest()
         expected_marker = f"CGPT-001\n{db_path.name}\n{digest}\n"
         if resume and (
             marker.is_symlink() or not marker.is_file() or marker.read_text() != expected_marker
@@ -370,6 +383,31 @@ class AdaptivePaperRuntime:
             db.update_lane_positions_only(lane="chart", positions=book)
             return True
 
+    async def inspect_candidate_quote(
+        self, order: PendingOrder,
+    ) -> CandidateQuote:
+        """Exercise the selected quote contract with the runtime's synthetic transport."""
+        if self.profile.quote_policy != "metis_candidate" or order.side not in ("BUY", "SELL"):
+            raise AdaptiveRejected("CANDIDATE_POLICY_REQUIRED")
+        if not is_valid_pool_address(order.pair_address, mint=order.mint) or not order.dex_id:
+            raise AdaptiveRejected("INVALID_OBSERVATION_IDENTITY")
+        is_buy = order.side == "BUY"
+        input_mint, output_mint = (SOL_MINT, order.mint) if is_buy else (order.mint, SOL_MINT)
+        started_at, observed_at = self._monotonic(), self._clock()
+        response = await fetch_candidate_quote(
+            self._transport, self._candidate_budget, self._clock,
+            input_mint=input_mint, output_mint=output_mint, amount=order.amount_atomic,
+        )
+        receipt = validate_metis_candidate(
+            response, input_mint=input_mint, output_mint=output_mint, amount=order.amount_atomic,
+            observed_at=observed_at, started_at=started_at,
+        )
+        # The candidate transport has no qualified block-height source.
+        if receipt.last_valid_block_height is not None:
+            raise AdaptiveRejected("CANDIDATE_BLOCK_EXPIRY_UNVERIFIABLE")
+        receipt.assert_current(self._clock(), self._monotonic())
+        return receipt
+
     async def _quote(self, order: PendingOrder, client: httpx.AsyncClient) -> tuple[dict, int, datetime]:
         is_buy = order.side == "BUY"
         input_mint, output_mint = (SOL_MINT, order.mint) if is_buy else (order.mint, SOL_MINT)
@@ -418,6 +456,9 @@ class AdaptivePaperRuntime:
             raise AdaptiveRejected("STALE_QUOTE_AT_SETTLEMENT")
 
     async def execute(self, request: AdaptiveBuy | AdaptiveSell) -> None:
+        # Candidate settlement and provider safety qualification are separate gates.
+        if self.profile.quote_policy != "strict":
+            raise AdaptiveRejected("CANDIDATE_SETTLEMENT_DISABLED")
         # Type and validation block legacy, partial, reentry and malformed constructed orders.
         async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
             if type(request) is AdaptiveBuy:
@@ -498,6 +539,8 @@ class AdaptivePaperRuntime:
 
     async def estimate_exit(self, request: AdaptiveSell) -> dict | None:
         """Validate a full-size quote for observation, without claiming or settling an exit."""
+        if self.profile.quote_policy != "strict":
+            raise AdaptiveRejected("CANDIDATE_SETTLEMENT_DISABLED")
         with self._db._lock:
             position = self._position(str(request.lifecycle_id))
             if not position or position["position_version"] != request.position_version:
