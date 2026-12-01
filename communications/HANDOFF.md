@@ -1,6 +1,6 @@
 # CHIBI dev_3 — shared handoff
-- Actual-paper launcher, frozen private config and persistent safety ownership prepared. [CDX-004C-AUTH-PREP](codex/responses/CDX-004C-AUTH-PREP_interactive_credentials.md), [review](chatgpt/reviews/REV-004C-AUTH-PREP_interactive_credentials.md): hidden credentials implemented, 55 focused passes reported; hard denial retained.
-- Operator confirms old Pi stopped/no restart, free-tier quota/no paid overage, $0 additional spend, one smoke and proposed pacing. Confirmations not independently verified.
-- Current authorized task: [CGPT-004C-PACING](chatgpt/directives/CGPT-004C-PACING_free_tier.md), narrow actual-profile cross-lane dispatch pacing and offline tests, inactive grant proposal, scoped publication.
-- Next response: codex/responses/CDX-004C-PACING_free_tier.md; independent review and exact time-bound activation commit before local manual launch.
-- No provider calls, actual prompts/secret access, session DB/claim, service/listener startup, Pi changes, wallet/signing/broadcast, merge or deployment. Full regression/lint/dashboard orchestration open. check dev_3; ff-only.
+- [CDX-004C-PACING](codex/responses/CDX-004C-PACING_free_tier.md), [REV-004C-PACING](chatgpt/reviews/REV-004C-PACING_free_tier.md): pacing accepted, 303 focused passes reported. Frozen config and hidden credentials ready; actual terminal/auth untested.
+- Operator confirms Pi stopped/no restart, free-tier capacity/no paid overage, $0 additional spend; authorizes exact one-session activation preparation and reviewed manual launch.
+- Current task: [CGPT-004C-ACTIVATE](chatgpt/directives/CGPT-004C-ACTIVATE_single_session.md), exact time-bound source grant, narrowly scoped offline checks and publication only. Opening chosen with 15-minute review lead; no auto extension.
+- Next response: codex/responses/CDX-004C-ACTIVATE_single_session.md. Independent review of exact activation SHA and window before operator manually launches. No Codex launch or actual prompts/provider calls.
+- No claim/session DB creation, existing DB/safety access, services/listeners, Pi changes, signing/broadcast, deployment/merge. Full regression/lint/dashboard orchestration open. check dev_3; ff-only.
