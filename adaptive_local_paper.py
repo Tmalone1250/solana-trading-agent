@@ -18,7 +18,7 @@ from adaptive_candidate_runner import denial_code
 from adaptive_candidate_session import EvidenceCandidateSession
 from adaptive_contract_transport import ActualSessionGrant, _local_paper_grant
 from adaptive_linux_clock import LinuxPaperClock
-from adaptive_paper_credentials import load_actual_credentials, prompt_actual_credentials
+from adaptive_paper_credentials import load_dotenv_credentials
 from adaptive_telemetry import HOST, PORT, local_adaptive_telemetry_config
 
 
@@ -202,7 +202,8 @@ async def _serve(plan, credentials):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("initialize", "credentials", "serve"))
+    parser.add_argument("action", choices=("initialize", "serve"))
+    parser.add_argument("--env-file", type=Path, default=Path(".env"))
     args = parser.parse_args(argv)
     root = Path.home() / ".chibi"
     try:
@@ -212,17 +213,7 @@ def main(argv=None):
         plan, grant = _authorized_plan(root)
         token = _local_paper_grant.set(grant)
         try:
-            path = root / "config" / "local-paper.credentials.env"
-            if args.action == "credentials":
-                if os.path.lexists(path):
-                    raise ValueError("LOCAL_PAPER_CREDENTIAL_FILE_ALREADY_EXISTS")
-                credentials = prompt_actual_credentials()
-                _write_private_once(path, (
-                    f"JUPITER_API_KEY={credentials.jupiter}\nGEMINI_API_KEY={credentials.gemini}\n"
-                ).encode())
-                print("LOCAL_PAPER_CREDENTIALS_SAVED", flush=True)
-                return 0
-            credentials = load_actual_credentials(path)
+            credentials = load_dotenv_credentials(args.env_file)
             LinuxPaperClock().evidence().validate()
             outcome = asyncio.run(_serve(plan, credentials))
             print(json.dumps(asdict(outcome)), flush=True)

@@ -10,6 +10,9 @@ import sys
 import termios
 import warnings
 
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 _NAMES = ("JUPITER_API_KEY", "GEMINI_API_KEY")
 _LIMIT = 64 * 1024
 _TARGET = re.compile(rb"^(?:export[ \t]+)?(JUPITER_API_KEY|GEMINI_API_KEY)\b")
@@ -20,6 +23,33 @@ _VALUE = re.compile(rb"""=[ \t]*(?:"([A-Za-z0-9_-]*)"|'([A-Za-z0-9_-]*)'|([A-Za-
 class CredentialPresence:
     jupiter: str
     gemini: str
+
+
+class _ProviderSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    JUPITER_API_KEY: SecretStr = SecretStr("")
+    GEMINI_API_KEY: SecretStr = SecretStr("")
+
+
+def load_dotenv_credentials(path: Path):
+    from adaptive_contract_transport import ActualProviderCredentials, _require_actual_activation
+
+    _require_actual_activation()
+    try:
+        settings = _ProviderSettings(_env_file=path)
+        jupiter = settings.JUPITER_API_KEY.get_secret_value()
+        gemini = settings.GEMINI_API_KEY.get_secret_value()
+        if any(_presence(key.encode("ascii")) != "PRESENT_NONEMPTY" for key in (jupiter, gemini)):
+            raise ValueError
+        return ActualProviderCredentials(jupiter, gemini)
+    except (OSError, ValueError, RuntimeError):
+        raise ValueError("SCOPED_CREDENTIALS_UNAVAILABLE") from None
 
 
 def _file_values(path: Path):

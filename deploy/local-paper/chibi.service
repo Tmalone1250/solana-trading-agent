@@ -4,7 +4,7 @@ Description=CHIBI actual-market paper owner and loopback telemetry
 [Service]
 Type=exec
 WorkingDirectory=@RELEASE@
-ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin PYTHONPATH=@PYTHON_DEPS@ @PYTHON@ -sB -m adaptive_local_paper serve
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin PYTHONPATH=@PYTHON_DEPS@ @PYTHON@ -sB -m adaptive_local_paper serve --env-file "@DOTENV@"
 UMask=0077
 NoNewPrivileges=yes
 Restart=no

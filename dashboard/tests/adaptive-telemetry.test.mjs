@@ -39,6 +39,31 @@ test("proxy requests only the fixed read-only upstream", async (t) => {
   assert.equal(fetch.mock.callCount(), 1);
 });
 
+test("proxy uses the configured Vercel origin and never forwards request credentials", async (t) => {
+  const name = "NEXT_PUBLIC_SOLANA_AGENT_URL";
+  const original = process.env[name];
+  t.after(() => {
+    if (original === undefined) delete process.env[name];
+    else process.env[name] = original;
+  });
+  process.env[name] = "https://telemetry.example.test/";
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "https://telemetry.example.test/api/adaptive/telemetry");
+    assert.equal(options.headers, undefined);
+    return Response.json(mockPayload);
+  });
+  const request = new Request("https://dashboard.example.test/api/adaptive/telemetry", {
+    headers: { Authorization: "Bearer test-value" },
+  });
+  assert.equal((await GET(request)).status, 200);
+
+  process.env[name] = "https://secret@telemetry.example.test/";
+  const rejected = await GET(request);
+  assert.equal(rejected.status, 503);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(await rejected.json(), { detail: "Adaptive paper telemetry unavailable" });
+});
+
 test("proxy hides upstream errors and supports unavailable status", async (t) => {
   const mock = t.mock.method(globalThis, "fetch", async () => {
     throw new Error("private failure");

@@ -1,0 +1,15 @@
+[Unit]
+Description=CHIBI read-only telemetry relay to the existing Cloudflare tunnel
+BindsTo=chibi.service
+PartOf=chibi.service
+After=chibi.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/ssh -NT -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -R 127.0.0.1:8002:127.0.0.1:8002 @TUNNEL_SSH_HOST@
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=chibi.service

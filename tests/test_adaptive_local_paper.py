@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import duckdb
@@ -8,13 +9,14 @@ import httpx
 import pytest
 
 import adaptive_local_paper as local
-from adaptive_actual_paper import ActualPaperPlan, _sha, prepare_runtime
+from adaptive_actual_paper import ActualPaperPlan, SessionOutcome, _sha, prepare_runtime
 from adaptive_adverse_store import AdverseStore
 from adaptive_budget import ACTUAL_PROFILE, AttemptDenied, CandidateBudget
 from adaptive_candidate_runner import EvidenceCandidateRunner
 from adaptive_candidate_session import EvidenceCandidateSession
 from adaptive_contract_transport import ActualContractTransport, _local_paper_grant
 from adaptive_paper import AdaptivePaperProfile
+from adaptive_paper_credentials import load_dotenv_credentials
 from adaptive_telemetry import PATH, create_adaptive_telemetry_app
 from db import utc_now
 from tests.test_adaptive_actual_readiness import OFFLINE_CREDENTIALS
@@ -72,6 +74,49 @@ def test_initialize_preserves_prior_claim_and_never_uses_prior_id(approved_local
         local._initialize(root)
     assert local._authorized_plan(root)[1] == grant
     assert not plan.session_db.parent.exists()
+
+
+def test_serve_loads_existing_dotenv_without_prompting(approved_local, monkeypatch):
+    root, _ = approved_local
+    local._initialize(root)
+    plan, grant = local._authorized_plan(root)
+    monkeypatch.setattr(local, "_authorized_plan", lambda _: (plan, grant))
+    monkeypatch.setattr(local.LinuxPaperClock, "evidence", Mock())
+    monkeypatch.delenv("JUPITER_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    env_file = root / ".env"
+    env_file.write_text(
+        'export JUPITER_API_KEY="local-jupiter-test-value" # comment\n'
+        "GEMINI_API_KEY='local-gemini-test-value'\n"
+        "EXECUTION_MODE=live\nTRADE_SIZE_SOL=5\n",
+        encoding="utf-8",
+    )
+
+    async def serve(current, credentials):
+        assert current is plan
+        assert credentials.jupiter == "local-jupiter-test-value"
+        assert credentials.gemini == "local-gemini-test-value"
+        return SessionOutcome("COMPLETED", 3.0, 0, False, False)
+
+    monkeypatch.setattr(local, "_serve", serve)
+    assert local.main(["serve", "--env-file", str(env_file)]) == 0
+
+
+@pytest.mark.parametrize("value", ["", "your_placeholder_key", "invalid secret with spaces", "local-gemini-test-value"])
+def test_dotenv_rejects_invalid_credentials(approved_local, monkeypatch, value):
+    root, _ = approved_local
+    local._initialize(root)
+    _, grant = local._authorized_plan(root)
+    monkeypatch.delenv("JUPITER_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    env_file = root / ".env"
+    env_file.write_text(f'JUPITER_API_KEY="{value}"\nGEMINI_API_KEY=local-gemini-test-value\n')
+    token = _local_paper_grant.set(grant)
+    try:
+        with pytest.raises(ValueError, match="^SCOPED_CREDENTIALS_UNAVAILABLE$"):
+            load_dotenv_credentials(env_file)
+    finally:
+        _local_paper_grant.reset(token)
 
 
 @pytest.mark.asyncio

@@ -6,11 +6,15 @@ CGPT-005 runs two manually started systemd user services. The paper owner serves
 - Owned telemetry at `http://127.0.0.1:8002/api/adaptive/telemetry`
 - Logs via `journalctl --user -u chibi.service -u chibi-dashboard.service -f`
 
-Build `dashboard` with the cached Node dependencies and `NEXT_TELEMETRY_DISABLED=1`. Render the unit templates with the absolute release, Python, Python dependencies and Node paths. Install them under `~/.config/systemd/user` and run `systemctl --user daemon-reload`. Both services are manual and have automatic restart disabled. The installed release should contain the dashboard build and its corresponding source commit.
+Build `dashboard` with the cached Node dependencies and `NEXT_TELEMETRY_DISABLED=1`. Render the unit templates with the absolute release, Python, Python dependencies, Node and existing backend `.env` paths. Install them under `~/.config/systemd/user` and run `systemctl --user daemon-reload`. Both services are manual and have automatic restart disabled. The installed release should contain the dashboard build and its corresponding source commit.
 
 From the installed release, run the cached Python in a clean environment with its verified dependency path, using `-sB -m adaptive_local_paper initialize` once. Initialization uses the approved private plan and paper profile under `~/.chibi/config`, checks previous session and claim metadata, and binds a new session ID to the original adverse-store owner. Preserve any earlier session or claim for reconciliation before initialization.
 
-From the same release and clean Python environment, run `-sB -m adaptive_local_paper credentials` in a local terminal once. The two keys are entered with echo disabled and written to `~/.chibi/config/local-paper.credentials.env` with mode 0600. A missing or invalid scoped file prevents startup before provider dispatch.
+The paper service loads and validates `JUPITER_API_KEY` and `GEMINI_API_KEY` from the existing backend `.env` at startup. Direct CLI starts default to `.env` in their working directory. Missing or invalid credentials prevent startup before provider dispatch.
+
+The Vercel dashboard uses its existing `NEXT_PUBLIC_SOLANA_AGENT_URL` to proxy `GET /api/adaptive/telemetry` server-side. The hostname must route that path to the paper owner's loopback telemetry listener. The local dashboard defaults to the same listener directly.
+
+When the existing Cloudflare tunnel runs on a separate host, render `chibi-telemetry-relay.service` with that host's existing SSH destination and enable it with `systemctl --user enable chibi-telemetry-relay.service`. It starts and stops with the paper owner. The tunnel should already point to its host's `127.0.0.1:8002`. The SSH host must permit loopback-only reverse forwarding. The telemetry listener serves only the read-only adaptive endpoint.
 
 ```sh
 systemctl --user start chibi-dashboard.service chibi.service
