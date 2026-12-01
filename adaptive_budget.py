@@ -10,6 +10,11 @@ from uuid import UUID, uuid4
 ROLLING = {"jupiter": 8, "dexscreener": 8, "rugcheck": 1, "gecko": 1, "gemini": 1}
 ORDINARY = {"jupiter": 18, "dexscreener": 12, "rugcheck": 5, "gecko": 5, "gemini": 5}
 RESERVED = {"jupiter": 64, "dexscreener": 96}
+EVIDENCE_ORDINARY = {"jupiter": 13, "dexscreener": 12, "gecko": 5, "gemini": 5, "rpc": 10}
+EVIDENCE_ROLLING = {**ROLLING, "rpc": 2}
+EVIDENCE_ROLLING.pop("rugcheck")
+EVIDENCE_PROFILE = "evidence-paper-fixture-205-v1"
+SYNTHETIC_PROFILE = "synthetic-205-v1"
 CADENCE = {"jupiter": 15, "dexscreener": 10}
 
 
@@ -20,7 +25,14 @@ class AttemptDenied(ValueError):
 class CandidateBudget:
     """Single offline session with atomic rolling and session attempt limits."""
 
-    def __init__(self, clock, *, wall_clock=None, connection=None, lock=None, resume=False):
+    def __init__(self, clock, *, wall_clock=None, connection=None, lock=None, resume=False, profile=SYNTHETIC_PROFILE):
+        if profile not in (SYNTHETIC_PROFILE, EVIDENCE_PROFILE):
+            raise AttemptDenied("UNKNOWN_BUDGET_PROFILE")
+        if profile == EVIDENCE_PROFILE and (connection is None or wall_clock is None):
+            raise AttemptDenied("EVIDENCE_BUDGET_REQUIRES_JOURNAL")
+        self._profile = profile
+        self._ordinary = EVIDENCE_ORDINARY if profile == EVIDENCE_PROFILE else ORDINARY
+        self._rolling = EVIDENCE_ROLLING if profile == EVIDENCE_PROFILE else ROLLING
         self._clock = clock
         self._started = clock()
         if not isfinite(self._started):
@@ -80,8 +92,8 @@ class CandidateBudget:
             [str(self.session_id), start, start + timedelta(seconds=900), start + timedelta(seconds=960)],
         )
         self._connection.execute(
-            "INSERT INTO adaptive_candidate_journal_head VALUES (?, 'synthetic-205-v1', 0)",
-            [str(self.session_id)],
+            "INSERT INTO adaptive_candidate_journal_head VALUES (?, ?, 0)",
+            [str(self.session_id), self._profile],
         )
 
     def _recover_journal(self):
@@ -104,7 +116,7 @@ class CandidateBudget:
         head = self._connection.execute(
             "SELECT session_id, profile, event_count FROM adaptive_candidate_journal_head LIMIT 2"
         ).fetchall()
-        if len(journal) >= 4096 or head != [(self.session_id, "synthetic-205-v1", len(journal))]:
+        if len(journal) >= 4096 or head != [(self.session_id, self._profile, len(journal))]:
             raise AttemptDenied("INVALID_CANDIDATE_JOURNAL_HEAD")
         last_elapsed = 0.0
         unpaired = Counter()
@@ -120,7 +132,7 @@ class CandidateBudget:
             self._sequence += 1
             if provider == "clock" and protection is None and backoff is None:
                 continue
-            if provider not in ROLLING:
+            if provider not in self._rolling:
                 raise AttemptDenied("INVALID_CANDIDATE_JOURNAL_PROVIDER")
             if type(protection) is bool and backoff is None:
                 self._check_attempt(provider, protection, elapsed)
@@ -207,6 +219,10 @@ class CandidateBudget:
             self._recorded_phase = phase
         return phase
 
+    @property
+    def profile(self):
+        return self._profile
+
     def status_snapshot(self):
         """Inspect previously charged counts and clocks without advancing the journal."""
         with self._lock:
@@ -230,7 +246,7 @@ class CandidateBudget:
             elif max((utc - self._started_utc).total_seconds(), elapsed + self._deadline_credit) >= 900:
                 phase = "SHUTDOWN"
             usage = []
-            for protection, caps in ((False, ORDINARY), (True, RESERVED)):
+            for protection, caps in ((False, self._ordinary), (True, RESERVED)):
                 for provider, capacity in caps.items():
                     used = self._counts[provider, protection]
                     usage.append({
@@ -251,7 +267,7 @@ class CandidateBudget:
     def backoff(self, provider, seconds):
         with self._lock:
             elapsed = self._elapsed()
-            if provider not in ROLLING or not isfinite(seconds) or seconds < 0:
+            if provider not in self._rolling or not isfinite(seconds) or seconds < 0:
                 raise AttemptDenied("INVALID_BACKOFF")
             self._record(elapsed, provider, backoff=seconds)
             self._apply_backoff(provider, elapsed, seconds)
@@ -282,7 +298,7 @@ class CandidateBudget:
             self._apply_attempt(provider, protection, elapsed)
 
     def _check_attempt(self, provider, protection, elapsed):
-        allocation = RESERVED if protection else ORDINARY
+        allocation = RESERVED if protection else self._ordinary
         if provider not in allocation or self._past_deadline(elapsed, 960 if protection else 900):
             raise AttemptDenied("REQUEST_OUT_OF_SCOPE")
         if not protection and self._halt_entries:
@@ -295,11 +311,16 @@ class CandidateBudget:
             self._window.popleft()
         if len(self._window) >= 19 or sum(self._counts.values()) >= 205:
             raise AttemptDenied("GLOBAL_ATTEMPT_LIMIT")
+        if (
+            self._profile == EVIDENCE_PROFILE and not protection
+            and sum(not lane for _, _, lane in self._window) >= 9
+        ):
+            raise AttemptDenied("ORDINARY_ROLLING_LIMIT")
         key = provider, protection
         if self._counts[key] >= allocation[provider]:
             raise AttemptDenied("SESSION_ATTEMPT_LIMIT")
         reserved_rolling = 60 // CADENCE[provider] if provider in CADENCE else 0
-        lane_cap = reserved_rolling if protection else ROLLING[provider] - reserved_rolling
+        lane_cap = reserved_rolling if protection else self._rolling[provider] - reserved_rolling
         if sum((source, lane) == key for _, source, lane in self._window) >= lane_cap:
             raise AttemptDenied("ROLLING_ATTEMPT_LIMIT")
 
