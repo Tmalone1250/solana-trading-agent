@@ -1,10 +1,14 @@
-"""Strict, presence-only inspection of the two scoped dotenv definitions."""
+"""Scoped credential input and presence-only inspection for actual paper."""
 
 from dataclasses import dataclass
+import getpass
 import os
 from pathlib import Path
 import re
 import stat
+import sys
+import termios
+import warnings
 
 _NAMES = ("JUPITER_API_KEY", "GEMINI_API_KEY")
 _LIMIT = 64 * 1024
@@ -85,4 +89,37 @@ def load_actual_credentials(path: Path):
             raise ValueError
         return ActualProviderCredentials(*(values[name].decode("ascii") for name in _NAMES))
     except (OSError, ValueError, RuntimeError):
+        raise ValueError("SCOPED_CREDENTIALS_UNAVAILABLE") from None
+
+
+def prompt_actual_credentials():
+    from adaptive_contract_transport import ActualProviderCredentials, _require_actual_activation
+
+    _require_actual_activation()
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        try:
+            if not os.isatty(fd) or os.tcgetpgrp(fd) != os.getpgrp():
+                raise ValueError
+            termios.tcgetattr(fd)
+            with warnings.catch_warnings():
+                # getpass reopens /dev/tty. Prevent its stdin fallback even if
+                # the terminal disappears after this check.
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                previous_stdin = sys.stdin
+                sys.stdin = None
+                try:
+                    credentials = ActualProviderCredentials(
+                        getpass.getpass("Jupiter API key: "),
+                        getpass.getpass("Gemini API key: "),
+                    )
+                finally:
+                    sys.stdin = previous_stdin
+        finally:
+            os.close(fd)
+        if any(_presence(key.encode("ascii")) != "PRESENT_NONEMPTY"
+               for key in (credentials.jupiter, credentials.gemini)):
+            raise ValueError
+        return credentials
+    except (OSError, termios.error, ValueError, RuntimeError, getpass.GetPassWarning, EOFError, KeyboardInterrupt):
         raise ValueError("SCOPED_CREDENTIALS_UNAVAILABLE") from None

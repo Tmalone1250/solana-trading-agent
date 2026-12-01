@@ -18,14 +18,15 @@ The [plan example](examples/session.actual-paper.json) and [profile example](exa
    python -c 'from pathlib import Path; from adaptive_adverse_store import AdverseStore; from adaptive_budget import ACTUAL_PROFILE; print(AdverseStore.provision(Path("/absolute/private/owned.actual-safety"), profile=ACTUAL_PROFILE))'
    ```
 
-4. Provide a regular canonical owner-only credentials file (0400 or 0600) with the two exact names `JUPITER_API_KEY` and `GEMINI_API_KEY`. The loader reads only those definitions into the scoped in-memory credential object. Use plain single-line values and avoid duplicates, placeholders and interpolation. No values belong in the plan, terminal arguments, or artifacts. The linked Amaterasu worktree file failed the privacy check in prep.
-5. Review the exact plan, adaptive profile, credential permissions, expected start deadline and fixed original shutdown horizon. A separately authorized code change must supply one `ActualSessionGrant` for the reviewed owner, canonical session DB, session UUID, selected mode, normalized plan/profile digests and UTC limits. Retain the constructor, request and session checks. A new grant is consumed by an exclusive claim in the owned store before the session DB is created. Preserve a partial startup and its claim for review. Exit-only recovery requires a separately reviewed grant for the same session UUID and original horizon. A config or environment toggle cannot supply this grant.
+4. Choose one credential source. `--prompt-credentials` requires a foreground controlling terminal and requests Jupiter and Gemini keys with hidden input. The launcher checks the grant before prompting and rechecks it after input, including the clock for a new session. With `--credentials-file`, provide a regular canonical owner-only file (0400 or 0600) with the two exact names `JUPITER_API_KEY` and `GEMINI_API_KEY`. Use plain single-line values and avoid duplicates, placeholders and interpolation. Keep values out of the plan, terminal arguments and artifacts.
+5. Review the exact plan, adaptive profile, credential source, expected start deadline and fixed original shutdown horizon. A separately authorized code change must supply one `ActualSessionGrant` for the reviewed owner, canonical session DB, session UUID, selected mode, normalized plan/profile digests and UTC limits. Retain the constructor, request and session checks. A new grant is consumed by an exclusive claim in the owned store before the session DB is created. Preserve a partial startup and its claim for review. Exit-only recovery requires a separately reviewed grant for the same session UUID and original horizon. A config or environment toggle cannot supply this grant.
 
 ## Future invocation, stop and recovery
 
 These commands describe the future invocation and currently return a hard denial. The actual listener and dashboard launch require their own authorization.
 
 ```sh
+python -m adaptive_actual_paper --start /absolute/private/session.actual-paper.json --session-mode new --prompt-credentials
 python -m adaptive_actual_paper --start /absolute/private/session.actual-paper.json --session-mode new --credentials-file /absolute/private/credentials.env
 python -m adaptive_actual_paper --start /absolute/private/recovery.actual-paper.json --session-mode exit-only --credentials-file /absolute/private/credentials.env
 ```

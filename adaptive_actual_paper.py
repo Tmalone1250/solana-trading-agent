@@ -17,7 +17,7 @@ from adaptive_contract_transport import ActualActivationDenied, ActualSessionGra
 from adaptive_candidate_runner import EvidenceCandidateRunner
 from adaptive_linux_clock import LinuxPaperClock
 from adaptive_paper import ActualPaperRuntime, load_adaptive_profile
-from adaptive_paper_credentials import load_actual_credentials
+from adaptive_paper_credentials import load_actual_credentials, prompt_actual_credentials
 from adaptive_runner import RunnerPolicy
 
 
@@ -205,30 +205,41 @@ def main(argv=None):
     command = parser.add_mutually_exclusive_group(required=True)
     command.add_argument("--check-config", metavar="ABSOLUTE_PLAN_JSON", type=Path)
     command.add_argument("--start", metavar="ABSOLUTE_PLAN_JSON", type=Path)
-    parser.add_argument("--credentials-file", type=Path)
+    credentials = parser.add_mutually_exclusive_group()
+    credentials.add_argument("--credentials-file", type=Path)
+    credentials.add_argument("--prompt-credentials", action="store_true")
     parser.add_argument("--session-mode", choices=("new", "exit-only"))
     args = parser.parse_args(argv)
     try:
         if args.start is None:
-            if args.credentials_file is not None or args.session_mode is not None:
+            if args.credentials_file is not None or args.prompt_credentials or args.session_mode is not None:
                 raise ValueError("STRUCTURAL_PREFLIGHT_ONLY")
             _load_plan(args.check_config).preflight()
             print("ACTUAL_PAPER_CONFIG_STRUCTURE_VALID; ACTIVATION_DISABLED")
             return 0
 
-        # This must precede every plan read, key read, DB open and task start.
+        # This must precede every startup plan read, prompt, DB open and task start.
         grant = _require_actual_activation()
-        if args.credentials_file is None or args.session_mode is None:
-            raise ValueError("EXPLICIT_SESSION_MODE_AND_CREDENTIAL_FILE_REQUIRED")
+        if args.session_mode is None or (args.credentials_file is None and not args.prompt_credentials):
+            raise ValueError("EXPLICIT_SESSION_MODE_AND_CREDENTIAL_SOURCE_REQUIRED")
         plan = _load_plan(args.start)
         if plan.startup != args.session_mode:
             raise ValueError("SESSION_MODE_MISMATCH")
         _match_grant(plan, grant, datetime.now(timezone.utc))
-        if plan.startup == "new":
-            LinuxPaperClock().evidence().validate()
-        outcome = asyncio.run(_run_owned(
-            plan, lambda current: prepare_runtime(current, load_actual_credentials(args.credentials_file)),
-        ))
+        clock = LinuxPaperClock() if plan.startup == "new" else None
+        before_prompt = clock.evidence() if clock is not None else None
+        if before_prompt is not None:
+            before_prompt.validate()
+        if args.prompt_credentials:
+            scoped_keys = prompt_actual_credentials()
+            if clock is not None:
+                clock.evidence().elapsed_from(before_prompt)
+            _match_grant(plan, grant, datetime.now(timezone.utc))
+            outcome = asyncio.run(_run_owned(plan, lambda current: prepare_runtime(current, scoped_keys)))
+        else:
+            outcome = asyncio.run(_run_owned(
+                plan, lambda current: prepare_runtime(current, load_actual_credentials(args.credentials_file)),
+            ))
     except ActualActivationDenied:
         parser.exit(2, "ACTUAL_PAPER_ACTIVATION_DISABLED_OR_UNAUTHORIZED\n")
     except Exception:
