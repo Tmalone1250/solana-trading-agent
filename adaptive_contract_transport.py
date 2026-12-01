@@ -1,6 +1,7 @@
 """Fixed provider contracts with an explicit, hard-disabled HTTPS adapter."""
 
 import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -26,6 +27,54 @@ _ENDPOINTS = {
     "decision": ("gemini", "POST", "https://generativelanguage.googleapis.com/v1beta/decisions"),
     "rpc": ("rpc", "POST", RPC_ORIGIN),
 }
+_ACTUAL_SPACING = {"jupiter": 1.25, "dexscreener": 1, "gecko": 6, "gemini": 30, "rpc": 1}
+
+
+class _ProviderPacer:
+    """One in-flight request per provider, with protection first at the next slot."""
+
+    def __init__(self, spacing, ready_at):
+        self.spacing = spacing
+        self.ready_at = ready_at
+        self.active = None
+        self.protected_waiters = 0
+
+    @asynccontextmanager
+    async def slot(self, loop, *, protection, allow_cooldown_wait):
+        if protection:
+            self.protected_waiters += 1
+        try:
+            # The caller supplies the absolute timeout for every wait.
+            while True:
+                if not protection and (self.protected_waiters or self.active is not None):
+                    raise AttemptDenied("PROVIDER_PACING_DEFERRED")
+                if self.active is not None:
+                    await self.active.wait()
+                    continue
+                delay = self.ready_at - loop.time()
+                if delay <= 0:
+                    self.active = asyncio.Event()
+                    break
+                if not (protection or allow_cooldown_wait):
+                    raise AttemptDenied("PROVIDER_PACING_DEFERRED")
+                await asyncio.sleep(delay)
+        finally:
+            if protection:
+                self.protected_waiters -= 1
+        try:
+            yield
+        finally:
+            self.active.set()
+            self.active = None
+
+    @asynccontextmanager
+    async def dispatch(self, loop):
+        try:
+            yield
+        finally:
+            # Connection setup can suspend before sending. Start the cooldown
+            # after the response closes (or this attempt fails or is cancelled).
+            self.ready_at = loop.time() + self.spacing
 
 
 class FixtureTransportRejected(CandidateQuoteRejected):
@@ -176,6 +225,16 @@ def _require_actual_activation() -> ActualSessionGrant:
     raise ActualActivationDenied("ACTUAL_PAPER_ACTIVATION_DISABLED")
 
 
+def _remaining_window(budget, clock, protection, grant):
+    remaining = budget.require_dispatch(protection=protection)
+    if grant is not None:
+        grant_remaining = (grant.stop_at - clock()).total_seconds()
+        if grant_remaining <= 0:
+            raise ActualActivationDenied("ACTUAL_SESSION_GRANT_EXPIRED")
+        remaining = min(remaining, grant_remaining)
+    return remaining
+
+
 @dataclass(frozen=True)
 class ActualProviderCredentials:
     jupiter: str = field(repr=False)
@@ -201,6 +260,7 @@ class _FixedContractTransport:
         self, budget, clock, endpoint, *, params, protection=False, pool=None,
         body=None, request_id=None, account_request_id=None,
     ):
+        grant = None
         if type(self) is ActualContractTransport:
             grant = _require_actual_activation()
             if (
@@ -258,20 +318,36 @@ class _FixedContractTransport:
             headers["Content-Type"] = "application/json"
         if request_id is not None and endpoint != "rpc" and type(self) is FixtureContractTransport:
             headers["X-Chibi-Fixture-Request-ID"] = str(request_id)
-        budget.charge(provider, protection=protection)
+        if grant is None:
+            budget.charge(provider, protection=protection)
         response_limit = 2_000_000 if endpoint == "rpc" else 128 * 1024
-        deadline = asyncio.get_running_loop().time() + 3
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 3
         try:
+            if grant is not None:
+                deadline = min(deadline, loop.time() + _remaining_window(budget, clock, protection, grant))
             async with asyncio.timeout_at(deadline) as timeout:
-                async with self._client() as client:
-                    remaining = budget.require_dispatch(protection=protection)
-                    if type(self) is ActualContractTransport:
-                        grant_remaining = (grant.stop_at - clock()).total_seconds()
-                        if grant_remaining <= 0:
-                            raise ActualActivationDenied("ACTUAL_SESSION_GRANT_EXPIRED")
-                        remaining = min(remaining, grant_remaining)
-                    deadline = min(deadline, asyncio.get_running_loop().time() + remaining)
+                async with AsyncExitStack() as stack:
+                    if grant is not None:
+                        pacer = self._pacers[provider]
+                        # These sequential requests complete an evidence pair or BUY quote.
+                        await stack.enter_async_context(pacer.slot(
+                            loop, protection=protection,
+                            allow_cooldown_wait=account_request_id is not None or endpoint == "order",
+                        ))
+                    client = await stack.enter_async_context(self._client())
+                    if grant is not None:
+                        _remaining_window(budget, clock, protection, grant)
+                        if loop.time() >= deadline:
+                            raise FixtureTransportRejected("FIXTURE_TIMEOUT")
+                        budget.charge(provider, protection=protection)
+                    remaining = _remaining_window(budget, clock, protection, grant)
+                    deadline = min(deadline, loop.time() + remaining)
+                    if loop.time() >= deadline:
+                        raise FixtureTransportRejected("FIXTURE_TIMEOUT")
                     timeout.reschedule(deadline)
+                    if grant is not None:
+                        await stack.enter_async_context(pacer.dispatch(loop))
                     async with client.stream(
                         method, url, params=params or None, headers=headers, content=body,
                     ) as response:
@@ -291,8 +367,10 @@ class _FixedContractTransport:
                                 raise FixtureTransportRejected("FIXTURE_BODY_LIMIT")
                             received.extend(chunk)
                         result = _decode(received)
-                        if asyncio.get_running_loop().time() >= deadline:
+                        if loop.time() >= deadline:
                             raise FixtureTransportRejected("FIXTURE_TIMEOUT")
+                        if grant is not None:
+                            _remaining_window(budget, clock, protection, grant)
                         if endpoint == "rpc" and decoded["method"] == "getAccountInfo":
                             self._remember_context(result, budget.session_id, request_id)
                         return result
@@ -340,6 +418,14 @@ class ActualContractTransport(_FixedContractTransport):
         grant = _require_actual_activation()
         if self._owned_budget is not None or budget.profile != ACTUAL_PROFILE or budget.session_id != grant.session_id:
             raise ActualActivationDenied("ACTUAL_SESSION_BUDGET_MISMATCH")
+        # A replayed charge could have reached the network just before exit.
+        # Give previously attempted providers a full cooldown on each bind.
+        attempted = budget.attempted_providers()
+        now = asyncio.get_running_loop().time()
+        self._pacers = {
+            provider: _ProviderPacer(spacing, now + spacing if provider in attempted else now)
+            for provider, spacing in _ACTUAL_SPACING.items()
+        }
         self._owned_budget = budget
 
     def _client(self):

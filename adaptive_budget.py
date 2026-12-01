@@ -230,6 +230,11 @@ class CandidateBudget:
     def profile(self):
         return self._profile
 
+    def attempted_providers(self):
+        """Return providers with durable attempts, including replayed attempts."""
+        with self._lock:
+            return {provider for provider, _lane in self._counts}
+
     def status_snapshot(self):
         """Inspect previously charged counts and clocks without advancing the journal."""
         with self._lock:
