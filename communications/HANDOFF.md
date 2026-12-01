@@ -1,6 +1,6 @@
 # CHIBI dev_3 — shared handoff
-- Milestones 1–3 conditional offline passes; Step 4A partial pass; REV-004B-DESIGN ratified adaptive paper contract only.
-- IMPL-1/2/3/3B/3C conditional offline passes; exit-only recovery. [CDX-004B-IMPL-3D](codex/responses/CDX-004B-IMPL-3D_autonomous_entry.md) and [REV-004B-IMPL-3D](chatgpt/reviews/REV-004B-IMPL-3D_autonomous_entry.md): conditional autonomous synthetic lifecycle pass, 199 focused passes reported.
-- Current authorized task: [CGPT-004B-IMPL-4](chatgpt/directives/CGPT-004B-IMPL-4_runtime_dashboard.md), offline runtime/dashboard integration, synthetic lifecycle telemetry, disabled real-provider boundary; scoped implementation/tests/commit/push/report explicitly authorized.
-- Next response: codex/responses/CDX-004B-IMPL-4_runtime_dashboard.md; independent review. Actual provider qualification, spend and 4C startup pending.
-- No external provider calls, credentials, actual DB access, service startup, signing/execution/broadcast, Pi/Vercel/tailnet changes or merges. Full regression/lint outstanding. Use check dev_3 protocol; fast-forward only.
+- Milestones 1–3 and IMPL-1/2/3/3B/3C/3D conditional offline passes; exit-only recovery.
+- [CDX-004B-IMPL-4](codex/responses/CDX-004B-IMPL-4_runtime_dashboard.md) and [REV-004B-IMPL-4](chatgpt/reviews/REV-004B-IMPL-4_runtime_dashboard.md): conditional offline runtime/dashboard pass, 203 focused backend and 4 frontend tests reported; full regression/lint open.
+- Current authorized task: [CGPT-004B-QUAL](chatgpt/directives/CGPT-004B-QUAL_provider_contracts.md), at most eight specified one-shot qualification requests, no retries/redirects, scoped credentials only, sanitized report commit/push. Shield request conditional on prior canonical endpoint verification.
+- Next response: codex/responses/CDX-004B-QUAL_provider_contracts.md; independent review. Actual real transport, runtime spend and 4C startup pending.
+- No other provider calls, code/config changes, actual DB access, services, wallet/taker, signing/execution/broadcast, Pi/Vercel/tailnet changes or merges. Use check dev_3 protocol; fast-forward only.
