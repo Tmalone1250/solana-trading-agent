@@ -269,13 +269,16 @@ class AdaptivePaperRuntime:
         clean.assert_safe(mint, now)
         return clean
 
-    def _candidate_loss_check(self):
+    def candidate_session_pnl(self):
         # Each candidate settlement records only its incremental PnL contribution.
         total = self._db._conn.execute(
             "SELECT sum(CAST(json_extract(quote, '$.session_pnl_delta_sol') AS DECIMAL(20,9))) "
             "FROM adaptive_fills"
         ).fetchone()[0]
-        if total is not None and total <= Decimal("-0.03"):
+        return total if total is not None else Decimal(0)
+
+    def _candidate_loss_check(self):
+        if self.candidate_session_pnl() <= Decimal("-0.03"):
             raise AdaptiveRejected("CANDIDATE_SESSION_LOSS_HIT")
 
     def _require_candidate_entry_reserve(self):

@@ -1199,7 +1199,7 @@ async def test_autonomous_candidate_discovery_through_protected_sell(autonomous_
     runner, market, seen = autonomous_fixture
     runtime, now, mono, _, _, _ = candidate_fixture
     await runner.entry_once()
-    assert list(runner.events) == [(status, MINT) for status in ("DISCOVERED", "ENTER", "APPROVED", "BUY_SETTLED")]
+    assert [(event.status, event.mint) for event in runner.events] == [(status, MINT) for status in ("DISCOVERED", "ENTER", "APPROVED", "BUY_SETTLED")]
     [position] = runtime.portfolio()["chart_positions"]
     assert position["entry_sol"] == 0.1 and position["pair_address"] == POOL
     await runner.protection.tick()
@@ -1270,3 +1270,158 @@ async def test_candidate_runner_owns_independent_protection_task(autonomous_fixt
     finally:
         job.cancel()
         await asyncio.gather(job, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_candidate_dashboard_telemetry_follows_autonomous_lifecycle(autonomous_fixture, candidate_fixture):
+    from adaptive_candidate_session import SyntheticCandidateSession
+    from adaptive_telemetry import PATH, create_adaptive_telemetry_app
+
+    runner, market, _ = autonomous_fixture
+    runtime, now, mono, _, _, _ = candidate_fixture
+    session = SyntheticCandidateSession(runtime, runner)
+    transport = httpx.ASGITransport(app=create_adaptive_telemetry_app(session))
+    async with httpx.AsyncClient(transport=transport, base_url="http://local") as client:
+        async def get_view():
+            response = await client.get(PATH)
+            assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+            return response.json()
+
+        before = await get_view()
+        assert before["data_mode"] == "mock"
+        assert before["cash_sol"] == 3 and before["open_count"] == 0
+        candidate = before["candidate_session"]
+        assert candidate["provenance"] == "synthetic_fixture"
+        assert candidate["real_provider_status"] == "UNQUALIFIED"
+        assert candidate["actual_costs_sol"] is None
+        assert candidate["configured_positions"] == runtime.profile.max_positions
+        assert before["max_positions"] == 1 and candidate["budget"]["phase"] == "ENTRY"
+
+        await runner.entry_once()
+        await runner.protection.tick()
+        during = await get_view()
+        [position] = during["positions"]
+        assert position["mark_status"] == "current" and position["quote_status"] == "unavailable"
+        assert during["portfolio_net_exit_value_sol"] is None and during["net_unrealized_sol"] is None
+        candidate = during["candidate_session"]
+        assert candidate["latest_settlement"]["side"] == "BUY"
+        assert candidate["latest_settlement"]["simulated_output"] == 997_500
+        assert [event["status"] for event in candidate["events"]] == [
+            "DISCOVERED", "ENTER", "APPROVED", "BUY_SETTLED",
+        ]
+        assert candidate["events"][-1]["pool"] == POOL and candidate["events"][-1]["evidence_status"] == "current"
+
+        market["price"] = "0.03"
+        advance(now, mono, 15)
+        stale = await get_view()
+        assert stale["positions"][0]["mark_status"] == "stale" and stale["positions"][0]["mark_sol"] is None
+
+        original = runtime._transport
+        requested, release = asyncio.Event(), asyncio.Event()
+
+        async def waiting(request):
+            if request.url.path == "/swap/v2/order":
+                requested.set()
+                await release.wait()
+            return await original.handle_async_request(request)
+
+        runtime._transport = httpx.MockTransport(waiting)
+        task = asyncio.create_task(runner.protection.tick())
+        try:
+            await asyncio.wait_for(requested.wait(), 1)
+            closing = await get_view()
+            assert closing["open_count"] == 1
+            assert closing["candidate_session"]["pending_exit"] == "HARD_STOP"
+            assert closing["candidate_session"]["protection"] == "EXIT_PENDING"
+        finally:
+            release.set()
+            await task
+
+        after = await get_view()
+        assert after["open_count"] == 0 and after["positions"] == []
+        assert after["cash_sol"] == pytest.approx(2.99973)
+        assert after["closed_trades"][0]["pnl_sol"] == pytest.approx(-0.00027)
+        candidate = after["candidate_session"]
+        assert candidate["session_pnl_sol"] == pytest.approx(-0.00027)
+        assert candidate["pending_exit"] is None and candidate["latest_settlement"]["side"] == "SELL"
+        assert sum(row["used"] for row in candidate["budget"]["usage"]) == 9
+        [count] = runtime._db._conn.execute(
+            "SELECT count(*) FROM adaptive_candidate_budget_events"
+        ).fetchone()
+        assert count == 9
+        assert (await client.post(PATH)).status_code == 405
+        assert "routePlan" not in json.dumps(after) and "safety" not in json.dumps(after)
+
+
+@pytest.mark.asyncio
+async def test_candidate_session_reports_blocked_buy_and_drains_ownership(autonomous_fixture, candidate_fixture):
+    from adaptive_candidate_session import SyntheticCandidateSession
+    from adaptive_telemetry import build_telemetry
+
+    runner, _, seen = autonomous_fixture
+    runtime, now, mono, _, overrides, _ = candidate_fixture
+    overrides["transaction"] = "invalid fixture"
+    session = SyntheticCandidateSession(runtime, runner)
+    async with session:
+        # Serialize with the supervised worker, whichever acquires the entry lock first.
+        await runner.entry_once()
+        view = build_telemetry(session.snapshot())
+        assert view.open_count == 0
+        [event] = [event for event in view.candidate_session.events if event.status == "BUY_BLOCKED"]
+        assert event.reason and event.mint == MINT
+        assert view.candidate_session.latest_settlement is None
+        assert view.candidate_session.status == "RUNNING"
+        advance(now, mono, 181)
+        await runner.entry_once()
+        assert sum(path == "/swap/v2/order" for _, path in seen) == 1
+    assert runtime._directory_fd is None and session._task.done()
+
+
+@pytest.mark.asyncio
+async def test_candidate_recovered_telemetry_exposes_unresolved_cutoff(candidate_fixture):
+    from adaptive_candidate_session import SyntheticCandidateSession
+    from adaptive_telemetry import build_telemetry
+
+    runtime, now, mono, calls, _, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    runtime._protection_request(evidence.order_id, "HARD_STOP")
+    runtime.close()
+    now[0] += timedelta(seconds=960)
+    reopened = reopen_candidate(runtime, now, mono)
+    try:
+        view = build_telemetry(SyntheticCandidateSession(reopened).snapshot())
+        candidate = view.candidate_session
+        assert view.open_count == 1 and view.max_positions == 0
+        assert candidate.recovered_exit_only and candidate.unresolved_exposure
+        assert candidate.pending_exit == "HARD_STOP" and candidate.budget.phase == "ENDED"
+        assert len(calls) == 1
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_candidate_telemetry_sanitizes_task_failure_and_marks_clock_denial(
+    autonomous_fixture, candidate_fixture, monkeypatch,
+):
+    from adaptive_candidate_session import SyntheticCandidateSession
+    from adaptive_telemetry import build_telemetry
+
+    runner, _, _ = autonomous_fixture
+    runtime, now, _, _, _, _ = candidate_fixture
+
+    async def fail():
+        raise RuntimeError("internal path and private request")
+
+    monkeypatch.setattr(runner, "run", fail)
+    session = SyntheticCandidateSession(runtime, runner)
+    async with session:
+        await session._task
+        now[0] -= timedelta(seconds=1)
+        view = build_telemetry(session.snapshot()).model_dump_json()
+        assert '"status":"FAILED"' in view and '"phase":"CLOCK_UNAVAILABLE"' in view
+        assert "private request" not in view
+        assert runtime._db._conn.execute(
+            "SELECT count(*) FROM adaptive_candidate_budget_events"
+        ).fetchone() == (0,)

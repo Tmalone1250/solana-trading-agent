@@ -30,6 +30,24 @@ globalThis.fetch = async (input) => {
     daily_pnl_sol: 0, daily_loss_limit_sol: 0.3, daily_loss_halted: false,
     valuation_coverage: "partial", portfolio_net_exit_value_sol: null, net_unrealized_sol: null,
     positions, closed_trades: [closed],
+    candidate_session: requests === 1 ? {
+      provenance: "synthetic_fixture", real_provider_status: "UNQUALIFIED", status: "RUNNING",
+      recovered_exit_only: false, configured_positions: 10, session_pnl_sol: -0.00027,
+      entry_halt: "PROTECTION_DEGRADED", protection: "EXIT_PENDING", protection_degraded: true,
+      pending_exit: "HARD_STOP", unresolved_exposure: false, actual_costs_sol: null,
+      budget: {
+        session_id: "fixture", phase: "ENTRY", started_at: "2026-11-30T12:00:00Z",
+        entry_ends_at: "2026-11-30T12:15:00Z", shutdown_ends_at: "2026-11-30T12:16:00Z",
+        usage: [{ provider: "jupiter", lane: "reserved", used: 1, remaining: 63 }],
+        ordinary_halted: false, providers_in_backoff: [],
+      },
+      events: [{
+        status: "BUY_BLOCKED", reason: "CANDIDATE_RESPONSE_TOO_LARGE", mint: "fixture-mint",
+        pool: "fixture-pool", dex: "fixture-dex", version: 1, observed_at: "2026-11-30T12:00:00Z",
+        evidence_at: null, evidence_status: "unavailable", evidence_source: null,
+      }],
+      latest_settlement: null,
+    } : null,
   };
   return Response.json(result);
 };
@@ -55,6 +73,10 @@ async function run() {
   document.body.append(mount);
   createRoot(mount).render(<DashboardClient />);
   await until(() => selected() === "Token 0");
+  const summary = document.querySelector('[aria-label="Synthetic session"]');
+  assert(summary?.textContent?.includes("Real providers unqualified"), "fixture qualification is explicit");
+  assert(summary?.textContent?.includes("Pending exit hard stop"), "pending exit is surfaced");
+  assert(summary?.textContent?.includes("1 used, 63 remaining"), "reserved attempt usage is shown");
   const table = activeTable();
   assert(table.scrollHeight > table.clientHeight, "active rows scroll vertically");
   const header = table.querySelector("thead");

@@ -1,9 +1,10 @@
 """Read-only ASGI telemetry for an injected offline adaptive paper runner."""
 
 from typing import Literal, Protocol
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Response
-from pydantic import AwareDatetime, BaseModel, FiniteFloat
+from pydantic import AwareDatetime, BaseModel, ConfigDict, FiniteFloat
 from uvicorn import Config
 
 HOST = "127.0.0.1"
@@ -68,6 +69,70 @@ class ClosedTrade(BaseModel):
     closed_at: str
 
 
+class ReadOnlyModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class BudgetUse(ReadOnlyModel):
+    provider: Literal["jupiter", "dexscreener", "rugcheck", "gecko", "gemini"]
+    lane: Literal["ordinary", "reserved"]
+    used: int
+    remaining: int
+
+
+class CandidateBudgetView(ReadOnlyModel):
+    session_id: UUID
+    phase: Literal["ENTRY", "SHUTDOWN", "ENDED", "CLOCK_UNAVAILABLE"]
+    started_at: AwareDatetime
+    entry_ends_at: AwareDatetime
+    shutdown_ends_at: AwareDatetime
+    usage: tuple[BudgetUse, ...]
+    ordinary_halted: bool
+    providers_in_backoff: tuple[str, ...] | None
+
+
+class CandidateEventView(ReadOnlyModel):
+    status: str
+    observed_at: AwareDatetime
+    mint: str | None
+    pool: str | None
+    dex: str | None
+    version: int | None
+    evidence_at: AwareDatetime | None
+    evidence_status: Freshness
+    evidence_source: Literal["synthetic_request"] | None
+    reason: str | None
+
+
+class SettledCandidateQuote(ReadOnlyModel):
+    lifecycle_id: UUID
+    side: Literal["BUY", "SELL"]
+    quoted_output: int
+    minimum_output: int
+    simulated_output: int
+    assumed_network_fee_sol: FiniteFloat
+    extra_cost_10_bps_lamports: int
+    extra_cost_50_bps_lamports: int
+
+
+class CandidateSessionView(ReadOnlyModel):
+    provenance: Literal["synthetic_fixture"] = "synthetic_fixture"
+    real_provider_status: Literal["UNQUALIFIED"] = "UNQUALIFIED"
+    status: Literal["READY", "RUNNING", "COMPLETED", "CANCELLED", "FAILED"]
+    recovered_exit_only: bool
+    configured_positions: int
+    session_pnl_sol: FiniteFloat
+    entry_halt: str | None
+    protection: str
+    protection_degraded: bool
+    pending_exit: Literal["HARD_STOP", "SESSION_SHUTDOWN"] | None
+    unresolved_exposure: bool
+    actual_costs_sol: None = None
+    budget: CandidateBudgetView
+    events: tuple[CandidateEventView, ...]
+    latest_settlement: SettledCandidateQuote | None
+
+
 class AdaptiveTelemetry(BaseModel):
     execution_mode: Literal["paper"] = "paper"
     data_mode: Literal["mock"] = "mock"
@@ -83,6 +148,7 @@ class AdaptiveTelemetry(BaseModel):
     net_unrealized_sol: FiniteFloat | None
     positions: list[Position]
     closed_trades: list[ClosedTrade]
+    candidate_session: CandidateSessionView | None = None
 
 
 def build_telemetry(snapshot: dict) -> AdaptiveTelemetry:
@@ -115,6 +181,7 @@ def build_telemetry(snapshot: dict) -> AdaptiveTelemetry:
         net_unrealized_sol=sum(p.net_unrealized_sol for p in covered) if complete else None,
         positions=positions,
         closed_trades=snapshot["closed_trades"],
+        candidate_session=snapshot.get("candidate_session"),
     )
 
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
+import re
 from typing import Literal
 from uuid import uuid4
 
@@ -43,6 +45,23 @@ class EntryCandidate:
     evidence: dict | None = None
 
 
+@dataclass(frozen=True)
+class CandidateEvent:
+    status: str
+    observed_at: datetime
+    mint: str | None
+    pool: str | None
+    dex: str | None
+    version: int | None
+    evidence_at: str | None
+    reason: str | None
+
+
+def denial_code(error):
+    code = str(error)
+    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code) else "EVIDENCE_OR_REQUEST_REJECTED"
+
+
 class SyntheticCandidateRunner:
     """One bounded discovery worker alongside the independent protection task."""
 
@@ -61,6 +80,8 @@ class SyntheticCandidateRunner:
         self._entry_lock = asyncio.Lock()
         self._next_feed = float("-inf")
         self._version = 0
+        # Each ENTER consumes a capped Gemini attempt, so this set is session-bounded.
+        self._enter_attempted: set[str] = set()
 
     async def run(self):
         async with asyncio.TaskGroup() as tasks:
@@ -69,8 +90,14 @@ class SyntheticCandidateRunner:
                 await self.entry_once()
                 await asyncio.sleep(min(self.policy.discovery_interval, self.policy.retry_interval))
 
-    def _event(self, status, mint=None):
-        self.events.append((status, mint))
+    def _event(self, status, mint=None, *, reason=None):
+        row = self.candidates.get(mint)
+        self.events.append(CandidateEvent(
+            status, self.runtime._clock(), mint,
+            row.identity.pool if row else None, row.identity.dex if row else None,
+            row.version or None if row else None,
+            row.evidence.get("price_observed_at") if row and row.evidence else None, reason,
+        ))
 
     def _admission(self):
         runtime = self.runtime
@@ -94,8 +121,8 @@ class SyntheticCandidateRunner:
             try:
                 self._admission()
                 await self._entry_cycle()
-            except (AdaptiveRejected, AttemptDenied, CandidateQuoteRejected):
-                self._event("ENTRY_BLOCKED")
+            except (AdaptiveRejected, AttemptDenied, CandidateQuoteRejected) as exc:
+                self._event("ENTRY_BLOCKED", reason=denial_code(exc))
             except ValidationError:
                 self._event("ENTRY_EVIDENCE_INVALID")
 
@@ -113,7 +140,7 @@ class SyntheticCandidateRunner:
             for identity in sorted(pools, key=lambda item: (item.mint, item.pool, item.dex)):
                 if len(self.candidates) >= self.policy.capacity:
                     break
-                if identity.mint not in self.candidates:
+                if identity.mint not in self.candidates and identity.mint not in self._enter_attempted:
                     self.candidates[identity.mint] = EntryCandidate(
                         identity, now + self.policy.residence_seconds, now,
                     )
@@ -184,16 +211,25 @@ class SyntheticCandidateRunner:
         self._event(action, mint)
         if action != "ENTER":
             return
-        self._admission()
-        runtime.approve(EntryApproval(
-            order_id=order_id, mint=mint, symbol=token.symbol or mint, pool=pool, dex=dex,
-            evidence_version=version, amount_atomic=round(runtime.profile.trade_sol * LAMPORTS_PER_SOL),
-            approved_at=now, price_observed_at=market.observed_at,
-            price_native=evidence["price_native"], decimals=token.decimals,
-        ), synthetic_safety=safety)
-        self._event("APPROVED", mint)
+        self._enter_attempted.add(mint)
+        approved = False
         try:
+            self._admission()
+            runtime.approve(EntryApproval(
+                order_id=order_id, mint=mint, symbol=token.symbol or mint, pool=pool, dex=dex,
+                evidence_version=version, amount_atomic=round(runtime.profile.trade_sol * LAMPORTS_PER_SOL),
+                approved_at=now, price_observed_at=market.observed_at,
+                price_native=evidence["price_native"], decimals=token.decimals,
+            ), synthetic_safety=safety)
+            approved = True
+            self._event("APPROVED", mint)
             await runtime.execute(AdaptiveBuy(order_id=order_id, mint=mint, evidence_version=version))
+        except (AdaptiveRejected, AttemptDenied, CandidateQuoteRejected) as exc:
+            self._event("BUY_BLOCKED", mint, reason=denial_code(exc))
+        except ValidationError:
+            self._event("BUY_BLOCKED", mint, reason="ENTRY_EVIDENCE_INVALID")
+        else:
+            self._event("BUY_SETTLED", mint)
         finally:
-            runtime.forget_approval(mint)
-        self._event("BUY_SETTLED", mint)
+            if approved:
+                runtime.forget_approval(mint)

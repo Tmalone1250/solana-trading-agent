@@ -29,6 +29,41 @@ export interface AdaptivePosition {
   protection: string;
 }
 
+export interface CandidateSession {
+  provenance: "synthetic_fixture";
+  real_provider_status: "UNQUALIFIED";
+  status: "READY" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED";
+  recovered_exit_only: boolean;
+  configured_positions: number;
+  session_pnl_sol: number;
+  entry_halt: string | null;
+  protection: string;
+  protection_degraded: boolean;
+  pending_exit: "HARD_STOP" | "SESSION_SHUTDOWN" | null;
+  unresolved_exposure: boolean;
+  actual_costs_sol: null;
+  budget: {
+    session_id: string;
+    phase: "ENTRY" | "SHUTDOWN" | "ENDED" | "CLOCK_UNAVAILABLE";
+    started_at: string;
+    entry_ends_at: string;
+    shutdown_ends_at: string;
+    usage: { provider: string; lane: "ordinary" | "reserved"; used: number; remaining: number }[];
+    ordinary_halted: boolean;
+    providers_in_backoff: string[] | null;
+  };
+  events: {
+    status: string; observed_at: string; mint: string | null; pool: string | null;
+    dex: string | null; version: number | null; evidence_at: string | null;
+    evidence_status: Freshness; evidence_source: "synthetic_request" | null; reason: string | null;
+  }[];
+  latest_settlement: {
+    lifecycle_id: string; side: "BUY" | "SELL"; quoted_output: number; minimum_output: number;
+    simulated_output: number; assumed_network_fee_sol: number;
+    extra_cost_10_bps_lamports: number; extra_cost_50_bps_lamports: number;
+  } | null;
+}
+
 export interface AdaptiveTelemetry {
   execution_mode: "paper";
   data_mode: "mock";
@@ -44,6 +79,7 @@ export interface AdaptiveTelemetry {
   net_unrealized_sol: number | null;
   positions: AdaptivePosition[];
   closed_trades: ClosedTrade[];
+  candidate_session?: CandidateSession | null;
 }
 
 export function selectLifecycle(

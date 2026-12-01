@@ -5,6 +5,7 @@ import { AdaptivePositionHero } from "@/components/ActivePositionHero";
 import { RecentTradesTable } from "@/components/RecentTradesTable";
 import {
   type AdaptiveTelemetry,
+  type CandidateSession,
   displayDuration,
   displayPercent,
   displayStatus,
@@ -78,6 +79,7 @@ export function DashboardClient() {
                 : formatSol(telemetry.portfolio_net_exit_value_sol)}</dd>
             </div>
           </dl>
+          {telemetry.candidate_session && <CandidateSessionPanel session={telemetry.candidate_session} />}
           <AdaptivePositionHero position={selected} />
           <section className="min-w-0 rounded-2xl border border-slate-800 bg-slate-900/60">
             <h2 className="border-b border-slate-800 px-5 py-3 text-sm font-semibold">Active Trades</h2>
@@ -135,5 +137,59 @@ export function DashboardClient() {
         </p>
       )}
     </main>
+  );
+}
+
+
+function CandidateSessionPanel({ session }: { session: CandidateSession }) {
+  const quote = session.latest_settlement;
+  return (
+    <section aria-label="Synthetic session" className="min-w-0 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-xs">
+      <h2 className="text-sm font-semibold">Synthetic session</h2>
+      <p className="mt-1 text-slate-300">Real providers unqualified · {displayStatus(session.status)} · {displayStatus(session.budget.phase)}</p>
+      <p className="mt-2">Simulated PnL {formatSol(session.session_pnl_sol, true)} · {session.configured_positions} configured slots</p>
+      <p className={session.protection_degraded ? "mt-1 text-amber-300" : "mt-1"}>
+        Protection {displayStatus(session.protection)}
+        {session.pending_exit && ` · Pending exit ${displayStatus(session.pending_exit)}`}
+        {session.unresolved_exposure && " · Unresolved exposure"}
+      </p>
+      {session.entry_halt && <p className="mt-1 text-amber-300">Entries paused · {displayStatus(session.entry_halt)}</p>}
+      <dl className="mt-3 grid gap-2 sm:grid-cols-2">
+        <div><dt className="text-slate-400">Entry cutoff</dt><dd>{new Date(session.budget.entry_ends_at).toISOString()}</dd></div>
+        <div><dt className="text-slate-400">Shutdown cutoff</dt><dd>{new Date(session.budget.shutdown_ends_at).toISOString()}</dd></div>
+      </dl>
+      <details className="mt-3">
+        <summary>Mock request attempts</summary>
+        <ul className="mt-2 grid gap-1 sm:grid-cols-2">
+          {session.budget.usage.map(({ provider, lane, used, remaining }) => (
+            <li key={`${provider}-${lane}`}>{provider} · {lane} · {used} used, {remaining} remaining</li>
+          ))}
+        </ul>
+        <p className="mt-2">Backoff · {session.budget.providers_in_backoff?.join(", ") || (session.budget.providers_in_backoff ? "None" : "Unknown")}</p>
+      </details>
+      {quote && (
+        <details className="mt-3">
+          <summary>Latest simulated {quote.side} settlement</summary>
+          <p className="mt-2 break-words">Provider output {quote.quoted_output}, minimum {quote.minimum_output}, simulated {quote.simulated_output} atomic units</p>
+          <p>Assumed fee {quote.assumed_network_fee_sol} SOL · Actual costs unknown</p>
+          <p>Additional cost sensitivity · {quote.extra_cost_10_bps_lamports} lamports at 10 bps, {quote.extra_cost_50_bps_lamports} at 50 bps</p>
+        </details>
+      )}
+      {session.events.length > 0 && (
+        <details className="mt-3">
+          <summary>Candidate decisions</summary>
+          <ul className="mt-2 max-h-40 space-y-2 overflow-auto">
+            {[...session.events].reverse().map((event, index) => (
+              <li className="break-all" key={`${event.observed_at}-${index}`}>
+                {displayStatus(event.status)} · <time dateTime={event.observed_at}>{new Date(event.observed_at).toLocaleTimeString()}</time>
+                {event.reason && ` · ${displayStatus(event.reason)}`}
+                {event.mint && ` · ${event.mint}`}
+                {event.evidence_at && ` · Evidence ${event.evidence_status}`}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
   );
 }

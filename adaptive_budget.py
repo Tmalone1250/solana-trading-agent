@@ -207,6 +207,47 @@ class CandidateBudget:
             self._recorded_phase = phase
         return phase
 
+    def status_snapshot(self):
+        """Inspect previously charged counts and clocks without advancing the journal."""
+        with self._lock:
+            try:
+                utc = self._utc()
+            except AttemptDenied:
+                utc = None
+            tick = self._clock()
+            elapsed = self._base_elapsed + (tick - self._started)
+            phase = "ENTRY"
+            if (
+                self._resume_clock_invalid or utc is None or not isfinite(tick)
+                or tick < self._last or utc < self._last_utc
+                or (self._resume_utc is not None and abs(
+                    (utc - self._resume_utc).total_seconds() - (tick - self._started)
+                ) > 2)
+            ):
+                phase = "CLOCK_UNAVAILABLE"
+            elif max((utc - self._started_utc).total_seconds(), elapsed + self._deadline_credit) >= 960:
+                phase = "ENDED"
+            elif max((utc - self._started_utc).total_seconds(), elapsed + self._deadline_credit) >= 900:
+                phase = "SHUTDOWN"
+            usage = []
+            for protection, caps in ((False, ORDINARY), (True, RESERVED)):
+                for provider, capacity in caps.items():
+                    used = self._counts[provider, protection]
+                    usage.append({
+                        "provider": provider, "lane": "reserved" if protection else "ordinary",
+                        "used": used, "remaining": capacity - used,
+                    })
+            return {
+                "session_id": self.session_id, "phase": phase,
+                "started_at": self._started_utc,
+                "entry_ends_at": self._started_utc + timedelta(seconds=900),
+                "shutdown_ends_at": self._started_utc + timedelta(seconds=960),
+                "usage": usage, "ordinary_halted": self._halt_entries,
+                "providers_in_backoff": sorted(
+                    provider for provider, end in self._blocked.items() if elapsed < end
+                ) if phase != "CLOCK_UNAVAILABLE" else None,
+            }
+
     def backoff(self, provider, seconds):
         with self._lock:
             elapsed = self._elapsed()
