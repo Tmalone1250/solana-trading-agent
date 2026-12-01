@@ -9,6 +9,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from adaptive_candidate_protection import SyntheticCandidateProtection
 from adaptive_candidate_settlement import SyntheticSafety
 from adaptive_quote import CandidateQuoteRejected
 from adaptive_paper import (
@@ -823,3 +824,155 @@ async def test_candidate_exit_uses_reserved_capacity_under_ordinary_exhaustion(c
     assert runtime._db._conn.execute(
         "SELECT protection FROM adaptive_candidate_budget_events ORDER BY sequence"
     ).fetchall() == [(False,), (False,), (False,), (False,), (True,)]
+
+
+def protection_fixture(candidate_fixture):
+    runtime, now, mono, calls, _, _ = candidate_fixture
+    base_transport = runtime._transport
+    market = {"price": "0.1", "status": 200, "attempts": 0}
+    sell_result = {"status": 200, "advance": 0}
+
+    async def handler(request):
+        if request.url.host == "dexscreener.invalid":
+            market["attempts"] += 1
+            assert request.url.path == f"/latest/dex/pairs/solana/{POOL}"
+            return httpx.Response(market["status"], json={"pairs": [{
+                "chainId": "solana", "pairAddress": POOL, "dexId": "raydium",
+                "baseToken": {"address": MINT}, "quoteToken": {"address": SOL_MINT},
+                "priceNative": market["price"], "liquidity": {"usd": 15000},
+            }]})
+        if request.url.params["outputMint"] == SOL_MINT:
+            mono[0] += sell_result["advance"]
+            now[0] += timedelta(seconds=sell_result["advance"])
+            if sell_result["status"] != 200:
+                calls.append(request)
+                return httpx.Response(sell_result["status"])
+        return await base_transport.handle_async_request(request)
+
+    runtime._transport = httpx.MockTransport(handler)
+    return SyntheticCandidateProtection(runtime, hard_loss_fraction=0.1), market, sell_result
+
+
+def advance(now, mono, seconds):
+    now[0] += timedelta(seconds=seconds)
+    mono[0] += seconds
+
+
+@pytest.mark.asyncio
+async def test_synthetic_protection_runs_during_stalled_entry_work(candidate_fixture):
+    runtime, now, _, calls, _, _ = candidate_fixture
+    runner, market, _ = protection_fixture(candidate_fixture)
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    market["price"] = "0.03"
+    stalled = asyncio.Event()
+    entry_work = asyncio.create_task(stalled.wait())
+    protection = asyncio.create_task(runner.run())
+    try:
+        for _ in range(10):
+            if runner.status == "EXIT_SETTLED":
+                break
+            await asyncio.sleep(0)
+        assert runner.status == "EXIT_SETTLED"
+        assert not entry_work.done()
+        assert market["attempts"] == 1 and len(calls) == 2
+        assert runtime.portfolio()["chart_positions"] == []
+        assert len(runtime.closed_trades()) == 1
+        assert runtime._pending_candidate_exit() is None
+        assert runtime._db._conn.execute(
+            "SELECT provider, protection FROM adaptive_candidate_budget_events ORDER BY sequence"
+        ).fetchall() == [("jupiter", False), ("dexscreener", True), ("jupiter", True)]
+    finally:
+        protection.cancel()
+        entry_work.cancel()
+        await asyncio.gather(protection, entry_work, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_synthetic_market_cadence_and_degraded_state(candidate_fixture):
+    runtime, now, mono, _, _, _ = candidate_fixture
+    runner, market, _ = protection_fixture(candidate_fixture)
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    await runner.tick()
+    assert runner.status == "MONITORING"
+    advance(now, mono, 5)
+    await runner.tick()
+    assert market["attempts"] == 1 and runner.status == "MONITORING"
+    market["status"] = 503
+    advance(now, mono, 5)
+    await runner.tick()
+    assert market["attempts"] == 2 and runner.status == "MARK_UNAVAILABLE"
+    with pytest.raises(AdaptiveRejected, match="CANDIDATE_PROTECTION_DEGRADED"):
+        runtime._require_candidate_entry_reserve()
+
+
+@pytest.mark.asyncio
+async def test_synthetic_mark_wall_age_stops_entry(candidate_fixture):
+    runtime, now, _, _, _, _ = candidate_fixture
+    runner, market, _ = protection_fixture(candidate_fixture)
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    await runner.tick()
+    assert runner.status == "MONITORING"
+    now[0] += timedelta(seconds=15)
+    await runner.tick()
+    assert market["attempts"] == 1 and runner.status == "MARK_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_synthetic_pending_exit_prioritizes_retry_and_rebinds_version(candidate_fixture):
+    runtime, now, mono, calls, _, _ = candidate_fixture
+    runner, market, sell_result = protection_fixture(candidate_fixture)
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    market["price"] = "0.03"
+    sell_result["status"] = 503
+    await runner.tick()
+    pending = runtime._pending_candidate_exit()
+    assert pending[2:] == (1, 997_500, "HARD_STOP") and runner.status == "EXIT_UNAVAILABLE"
+    position, = runtime.portfolio()["chart_positions"]
+    preview = runtime._exit_order(sell(position), position)
+    with pytest.raises(AdaptiveRejected, match="EXIT_ALREADY_IN_FLIGHT"):
+        await runtime.inspect_candidate_quote(preview)
+    assert runtime.observe(
+        evidence.order_id, 1, PositionObservation(observed_at=now[0], mark_sol=0.15, liquidity_usd=15000.0),
+    )
+    advance(now, mono, 5)
+    await runner.tick()
+    assert len(calls) == 2 and market["attempts"] == 1
+    assert runtime._pending_candidate_exit()[1:3] == (pending[1], 2)
+
+    advance(now, mono, 10)
+    sell_result["status"] = 200
+    await runner.tick()
+    assert len(calls) == 3 and runner.status == "EXIT_SETTLED"
+    assert candidate_evidence(runtime, pending[1])["version"] == 2
+    assert runtime._pending_candidate_exit() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [False, True])
+async def test_synthetic_shutdown_settles_only_inside_horizon(candidate_fixture, late):
+    runtime, now, mono, _, _, _ = candidate_fixture
+    runner, market, sell_result = protection_fixture(candidate_fixture)
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    advance(now, mono, 959 if late else 900)
+    sell_result["advance"] = int(late)
+    assert await runner.tick()
+    assert market["attempts"] == 0
+    if late:
+        assert runtime._pending_candidate_exit()[-1] == "SESSION_SHUTDOWN"
+        assert not await runner.tick()
+        assert runner.status == "UNRESOLVED_AT_SHUTDOWN"
+        assert len(runtime.portfolio()["chart_positions"]) == 1
+        assert runtime.closed_trades() == []
+    else:
+        assert runner.status == "EXIT_SETTLED"
+        assert len(runtime.closed_trades()) == 1

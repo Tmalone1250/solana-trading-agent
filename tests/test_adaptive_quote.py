@@ -1,6 +1,9 @@
 """Sanitized Metis examples and fail-closed offline receipt behavior."""
 
 import asyncio
+import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -302,3 +305,43 @@ async def test_transport_denies_arbitrary_url_and_real_transport_before_charge()
         await fetch_token_v2_search(None, budget, lambda: NOW, mint=BONK)
     for _ in range(4):
         budget.charge("jupiter")
+
+
+def test_attempt_charge_survives_abrupt_mock_handler_exit(tmp_path):
+    db_path = str(tmp_path / "crash.duckdb")
+    script = """
+import asyncio
+from datetime import datetime, timezone
+import json
+import os
+import sys
+
+sys.path[:] = json.loads(sys.argv[1])
+import duckdb
+import httpx
+
+from adaptive_budget import CandidateBudget
+from adaptive_quote_transport import fetch_candidate_quote
+from config import SOL_MINT
+
+now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+db = duckdb.connect(sys.argv[2])
+budget = CandidateBudget(lambda: 0, wall_clock=lambda: now, connection=db)
+async def terminate(request):
+    os._exit(73)
+
+asyncio.run(fetch_candidate_quote(
+    httpx.MockTransport(terminate), budget, lambda: now,
+    input_mint=SOL_MINT, output_mint=sys.argv[3], amount=9,
+))
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, json.dumps(sys.path), db_path, BONK],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 73, result.stderr
+    with duckdb.connect(db_path) as db:
+        assert db.execute(
+            "SELECT sequence, provider, protection FROM adaptive_candidate_budget_events"
+        ).fetchall() == [(0, "jupiter", False)]
+        assert db.execute("SELECT count(*) FROM adaptive_candidate_session").fetchone() == (1,)

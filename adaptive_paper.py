@@ -14,7 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from pydantic import (
@@ -26,7 +26,7 @@ from adaptive_budget import AttemptDenied, CandidateBudget
 from adaptive_candidate_settlement import (
     NETWORK_FEE_SOL, BoundCandidateQuote, SettlementIdentity, SyntheticSafety, check_entry_quote,
 )
-from adaptive_quote_transport import fetch_candidate_quote
+from adaptive_quote_transport import fetch_candidate_quote, fetch_pinned_market
 from adaptive_quote import CandidateQuote, validate_metis_candidate
 from config import LAMPORTS_PER_SOL, SOL_MINT, AgentConfig
 from breakout_ignition import normalize_and_filter_candles
@@ -222,6 +222,8 @@ class AdaptivePaperRuntime:
         self._approvals: dict[str, _Approval] = {}
         self._evidence_versions: dict[str, int] = {}
         self._exit_claims: set[str] = set()
+        self._protection_degraded = False
+        self._protection_owner = None
         self._directory_fd = self._own_directory(db_path, resume)
         try:
             self._db = self._open_database(db_path, resume)
@@ -269,6 +271,8 @@ class AdaptivePaperRuntime:
             raise AdaptiveRejected("CANDIDATE_SESSION_LOSS_HIT")
 
     def _require_candidate_entry_reserve(self):
+        if self._protection_degraded or self._pending_candidate_exit():
+            raise AdaptiveRejected("CANDIDATE_PROTECTION_DEGRADED")
         try:
             self._candidate_budget.require_entry_reserve()
         except AttemptDenied as exc:
@@ -320,6 +324,13 @@ class AdaptivePaperRuntime:
                     "CREATE TABLE adaptive_exit_attempts (order_id VARCHAR, lifecycle_id VARCHAR, "
                     "attempted_at TIMESTAMPTZ, status VARCHAR)"
                 )
+                if self._candidate:
+                    db._conn.execute(
+                        "CREATE TABLE adaptive_candidate_exits ("
+                        "lifecycle_id UUID PRIMARY KEY, order_id UUID NOT NULL UNIQUE, "
+                        "position_version BIGINT NOT NULL, quantity BIGINT NOT NULL, "
+                        "trigger VARCHAR NOT NULL)"
+                    )
                 with marker.open("x") as stream:
                     stream.write(expected_marker)
         except BaseException:
@@ -447,12 +458,76 @@ class AdaptivePaperRuntime:
             db.update_lane_positions_only(lane="chart", positions=book)
             return True
 
+    def _pending_candidate_exit(self):
+        return self._db._conn.execute(
+            "SELECT lifecycle_id, order_id, position_version, quantity, trigger "
+            "FROM adaptive_candidate_exits LIMIT 1"
+        ).fetchone()
+
+    def _protection_request(self, lifecycle, trigger=None):
+        """Persist the intent before quote I/O and rebind only its current version."""
+        db = self._db
+        with db._lock:
+            pending = self._pending_candidate_exit()
+            if pending:
+                previous_lifecycle, order_id, version, quantity, trigger = pending
+                if previous_lifecycle != lifecycle:
+                    raise AdaptiveRejected("CANDIDATE_EXIT_LIFECYCLE_CHANGED")
+                self._assert_unfilled(order_id)
+            elif trigger is None:
+                return None
+            position = self._position(str(lifecycle))
+            if position is None:
+                raise AdaptiveRejected("CANDIDATE_EXIT_POSITION_UNAVAILABLE")
+            current_version = position["position_version"]
+            current_quantity = position["token_amount"]
+            if pending is None:
+                order_id = uuid4()
+                db._conn.execute(
+                    "INSERT INTO adaptive_candidate_exits VALUES (?, ?, ?, ?, ?)",
+                    [str(lifecycle), str(order_id), current_version, current_quantity, trigger],
+                )
+            elif current_quantity != quantity or current_version < version:
+                raise AdaptiveRejected("CANDIDATE_EXIT_QUANTITY_OR_VERSION_CHANGED")
+            elif current_version != version:
+                db._conn.execute(
+                    "UPDATE adaptive_candidate_exits SET position_version = ? WHERE lifecycle_id = ?",
+                    [current_version, str(lifecycle)],
+                )
+            return AdaptiveSell(
+                order_id=order_id, lifecycle_id=lifecycle, position_version=current_version,
+                amount_atomic=current_quantity, reason="PROTECTION",
+            )
+
+    def _reconcile_candidate_exit(self):
+        """Clear settled intent only after the atomic fill exists and exposure is gone."""
+        db = self._db
+        with db._lock:
+            pending = self._pending_candidate_exit()
+            if pending and self._position(str(pending[0])) is None and db._conn.execute(
+                "SELECT 1 FROM adaptive_fills WHERE order_id = ? AND side = 'SELL'",
+                [str(pending[1])],
+            ).fetchone():
+                db._conn.execute(
+                    "DELETE FROM adaptive_candidate_exits WHERE lifecycle_id = ?", [str(pending[0])],
+                )
+                return True
+            return False
+
+    async def _protection_market(self, position):
+        return await fetch_pinned_market(
+            self._transport, self._candidate_budget, self._clock, protection=True,
+            pool=position["pair_address"], mint=position["mint"], dex=position["dex_id"],
+        )
+
     async def inspect_candidate_quote(
         self, order: PendingOrder,
     ) -> CandidateQuote:
         """Inspect a quote using ordinary capacity, including SELL previews."""
-        if self._exit_claims:
-            raise AdaptiveRejected("EXIT_ALREADY_IN_FLIGHT")
+        if self._candidate:
+            with self._db._lock:
+                if self._exit_claims or self._pending_candidate_exit():
+                    raise AdaptiveRejected("EXIT_ALREADY_IN_FLIGHT")
         return await self._candidate_quote(order, protection=False)
 
     async def _candidate_quote(self, order: PendingOrder, *, protection: bool) -> CandidateQuote:
@@ -676,6 +751,12 @@ class AdaptivePaperRuntime:
                 or position["token_amount"] != request.amount_atomic
             ):
                 raise AdaptiveRejected("POSITION_IDENTITY_VERSION_OR_QUANTITY_CHANGED")
+            if self._candidate:
+                pending = self._pending_candidate_exit()
+                if pending and pending[:4] != (
+                    request.lifecycle_id, request.order_id, request.position_version, request.amount_atomic,
+                ):
+                    raise AdaptiveRejected("CANDIDATE_EXIT_PENDING")
             if identity in self._exit_claims:
                 raise AdaptiveRejected("EXIT_ALREADY_IN_FLIGHT")
             self._exit_claims.add(identity)
@@ -743,6 +824,8 @@ class AdaptivePaperRuntime:
         if candidate is not None:
             now = self._clock()
             candidate.check(identity, now, self._monotonic())
+            if order.side == "SELL" and self._candidate_budget.phase() == "ENDED":
+                raise AdaptiveRejected("CANDIDATE_SHUTDOWN_ENDED")
             if safety is not None:
                 self._require_candidate_entry_reserve()
                 safety.assert_safe(order.mint, now)

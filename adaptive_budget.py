@@ -90,6 +90,15 @@ class CandidateBudget:
             and (self._last_utc - self._started_utc).total_seconds() >= deadline
         )
 
+    def phase(self):
+        with self._lock:
+            elapsed = self._elapsed()
+            if self._past_deadline(elapsed, 960):
+                return "ENDED"
+            if self._past_deadline(elapsed, 900):
+                return "SHUTDOWN"
+            return "ENTRY"
+
     def backoff(self, provider, seconds):
         with self._lock:
             elapsed = self._elapsed()
