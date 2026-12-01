@@ -77,6 +77,7 @@ class Candidate:
     due: float
     admitted: float
     evidence: dict | None = None
+    pinned_pool: tuple[str, str] | None = None
     version: int = 0
     failures: int = 0
     status: str = "DISCOVERED"
@@ -235,11 +236,24 @@ class AdaptiveRunner:
             data = {"assessment": None, "protection": "AWAITING_MARK", "peak_return": None,
                     **deepcopy(self.positions.get(row["lifecycle_id"], {}))}
             market = data.get("market")
+            data["mark_observed_at"] = market["observed_at"] if market else None
+            data["mark_status"] = (
+                "unavailable" if data.get("mark_sol") is None or not market
+                else "current" if self._fresh(market) else "stale"
+            )
+            data["price_status"] = market["price_status"] if market else None
+            data["mark_source"] = market["source"] if market else None
             if not self._fresh(market):
                 data["market"] = None
                 data["mark_sol"] = None
             preview = data.get("quote")
-            if not self._fresh(preview, self.runtime.profile.quote_age_seconds):
+            if preview and preview["quantity"] != row["token_amount"]:
+                preview = None
+            data["quote_observed_at"] = preview["observed_at"] if preview else None
+            data["quote_source"] = preview["source"] if preview else None
+            quote_current = self._fresh(preview, self.runtime.profile.quote_age_seconds)
+            data["quote_status"] = "current" if quote_current else "stale" if preview else "unavailable"
+            if not quote_current:
                 data.update(quote=None, net_unrealized_sol=None, net_return=None, drawdown=None)
             assessment = data.get("assessment")
             if assessment:
@@ -255,11 +269,16 @@ class AdaptiveRunner:
             data["holding_seconds"] = max(0, (now - datetime.fromisoformat(row["opened_at"])).total_seconds())
             public = {key: row[key] for key in (
                 "lifecycle_id", "position_version", "mint", "symbol", "pair_address", "dex_id",
-                "opened_at", "token_amount", "remaining_cost_basis_sol", "entry_fee_sol",
+                "opened_at", "token_amount", "entry_sol", "remaining_cost_basis_sol", "entry_fee_sol",
             )}
             views.append({**public, **data})
+        profile = self.runtime.profile
+        daily_loss_limit = book["daily_start_sol"] * profile.daily_loss_fraction
         return {
             "cash_sol": book["sol_balance"], "daily_pnl_sol": book["daily_pnl_sol"],
+            "daily_loss_limit_sol": daily_loss_limit,
+            "daily_loss_halted": book["daily_pnl_sol"] <= -daily_loss_limit,
+            "max_positions": profile.max_positions,
             "positions": views, "closed_trades": self.runtime.closed_trades(),
             "candidates": {key: {"status": c.status, "version": c.version, "due": c.due}
                            for key, c in self.candidates.items()},
@@ -356,11 +375,17 @@ class AdaptiveRunner:
                 evidence, status = None, "INSUFFICIENT_EVIDENCE"
             self._update_candidate(mint, evidence, status)
 
-    def _market_evidence(self, pair, at):
+    def _market_evidence(self, pair, at, *, mint):
+        if pair.get("chainId") != "solana" or not isinstance(pair.get("baseToken"), dict):
+            return None
+        if pair["baseToken"].get("address") != mint or not is_valid_pool_address(mint) or mint == SOL_MINT:
+            return None
         candidate = _parse_pair_to_candidate(pair, {}, int(at.timestamp() * 1000))
         if not candidate or not is_valid_pool_address(candidate.pair_address, mint=candidate.mint) or not candidate.dex_id:
             return None
-        price = number(pair.get("priceNative"))
+        quote = pair.get("quoteToken")
+        sol_quote = isinstance(quote, dict) and quote.get("address") == SOL_MINT
+        price = number(pair.get("priceNative")) if sol_quote else None
         liquidity = number((pair.get("liquidity") or {}).get("usd"))
         flow = (pair.get("txns") or {}).get("m5") or {}
         returns = pair.get("priceChange") or {}
@@ -368,6 +393,9 @@ class AdaptiveRunner:
         return {
             "mint": candidate.mint, "symbol": candidate.symbol[:64], "pool": candidate.pair_address,
             "dex": candidate.dex_id, "price_native": price if price else None,
+            "price_status": (
+                "DENOMINATION_UNAVAILABLE" if not sol_quote else "PRICE_UNAVAILABLE" if not price else "SOL"
+            ),
             "liquidity_usd": liquidity, "buy_count": number(flow.get("buys")),
             "sell_count": number(flow.get("sells")), "return_5m_pct": number(returns.get("m5"), minimum=-100),
             "return_1h_pct": number(returns.get("h1"), minimum=-100),
@@ -388,17 +416,25 @@ class AdaptiveRunner:
         decimals = item.get("decimals")
         if type(decimals) is not int or not 0 <= decimals <= 18:
             return None, "INSUFFICIENT_EVIDENCE"
-        rows = [row for p in pairs if (row := self._market_evidence(p, observed))]
+        candidate = self.candidates[mint]
+        pinned = candidate.pinned_pool
+        if pinned:
+            pairs = [p for p in pairs if p.get("pairAddress") == pinned[0]]
+        rows = [row for p in pairs if (row := self._market_evidence(p, observed, mint=mint))]
         if not rows:
             return None, "UNAVAILABLE"
         pool_keys = [(r["pool"], r["dex"]) for r in rows]
         if len({r["pool"] for r in rows}) != len(pool_keys):
             return None, "INSUFFICIENT_EVIDENCE"
-        pinned = self.candidates[mint].evidence
-        row = next((r for r in rows if pinned and r["pool"] == pinned["pool"] and r["dex"] == pinned["dex"]), None)
-        row = row or max(rows, key=lambda r: (r["liquidity_usd"] or 0, r["pool"]))
+        row = max(rows, key=lambda r: (r["liquidity_usd"] or 0, r["pool"]))
+        identity = row["pool"], row["dex"]
+        if pinned and identity != pinned:
+            return None, "UNAVAILABLE"
+        candidate.pinned_pool = identity
         if not self._fresh(row):
             return None, "STALE"
+        if row["price_status"] == "DENOMINATION_UNAVAILABLE":
+            return None, row["price_status"]
         if row["liquidity_usd"] is None or row["price_native"] is None:
             return None, "INSUFFICIENT_EVIDENCE"
         if row["liquidity_usd"] < self.policy.min_liquidity_usd:
@@ -518,6 +554,9 @@ class AdaptiveRunner:
             candidate.pass_snapshot = evidence
         if action != "ENTER":
             return
+        if evidence.get("price_status") != "SOL" or candidate.evidence.get("price_status") != "SOL":
+            candidate.status = "DENOMINATION_UNAVAILABLE"
+            return
         order_id = UUID(decision_id)
         approval_version = version * 2
         # Never resubmit an already evaluated version after an execution rejection.
@@ -578,7 +617,7 @@ class AdaptiveRunner:
             )
             if not pinned["pair"] or pinned["dex_id"] != row["dex_id"]:
                 raise ValueError("pool unavailable or changed")
-            market = self._market_evidence(pinned["pair"], observed)
+            market = self._market_evidence(pinned["pair"], observed, mint=row["mint"])
             if not self._fresh(market):
                 raise ValueError("stale market observation")
         except Exception as exc:
@@ -593,6 +632,8 @@ class AdaptiveRunner:
                 if market["price_native"] is not None else None)
         if mark is not None and not math.isfinite(mark):
             mark = None
+        if mark is None:
+            data.update(market=market, mark_sol=None)
         emergency = self._protection(data, market, mark, row)
         if identity in self.exits:
             if not emergency:
@@ -600,18 +641,25 @@ class AdaptiveRunner:
             running = self.exits[identity]
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
-        if not self.runtime.observe(UUID(identity), row["position_version"], PositionObservation(
-            observed_at=observed, mark_sol=mark, liquidity_usd=market["liquidity_usd"],
-        )):
-            return
-        version = row["position_version"] + 1
+        version = row["position_version"]
+        if mark is not None:
+            if not self.runtime.observe(UUID(identity), version, PositionObservation(
+                observed_at=observed, mark_sol=mark, liquidity_usd=market["liquidity_usd"],
+            )):
+                return
+            version += 1
         data.update(market=market, mark_sol=mark)
         if emergency:
             data["protection"] = emergency
             if self.clock().timestamp() >= data.get("emergency_retry_due", 0):
                 self._dispatch_exit(identity, version, row["token_amount"], market, "PROTECTION")
             return
-        data["protection"] = "PROTECTED" if data.get("tightened") else "MONITORING"
+        if mark is not None:
+            data["protection"] = "PROTECTED" if data.get("tightened") else "MONITORING"
+        else:
+            data["protection"] = (
+                market["price_status"] if market["price_status"] != "SOL" else "MARK_UNAVAILABLE"
+            )
         if identity not in self.previews and len(self.previews) < self.policy.preview_workers:
             self._spawn(self._preview(identity, version, row, market), self.previews, identity)
         if not data.get("model_pending"):
@@ -669,7 +717,8 @@ class AdaptiveRunner:
             net = quote["gross_sol"] - self.runtime.profile.tx_fee_sol - basis
             gain = net / basis
             peak = max(data.get("peak_return", gain), gain)
-            data.update(quote=quote, net_unrealized_sol=net, net_return=gain, peak_return=peak,
+            data.update(quote={**quote, "net_sol": quote["gross_sol"] - self.runtime.profile.tx_fee_sol},
+                        net_unrealized_sol=net, net_return=gain, peak_return=peak,
                         drawdown=peak - gain)
         except Exception as exc:
             self._event("QUOTE_UNAVAILABLE", identity=identity, error=type(exc).__name__)

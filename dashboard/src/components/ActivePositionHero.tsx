@@ -3,6 +3,13 @@
 import { ExternalLink, Radar, TrendingUp } from "lucide-react";
 import { LiveJupiterPnl, TelemetryPayload, formatSol } from "@/lib/types";
 
+import {
+  type AdaptivePosition,
+  displayDuration,
+  displayPercent,
+  displayStatus,
+} from "@/lib/adaptive-telemetry";
+
 interface Props {
   telemetry: TelemetryPayload | null;
 }
@@ -285,6 +292,52 @@ export function ActivePositionHero({ telemetry }: Props) {
           </div>
         </div>
       )}
+    </section>
+  );
+}
+
+export function AdaptivePositionHero({ position }: { position?: AdaptivePosition }) {
+  const metrics = position ? [
+    ["Entry cost", formatSol(position.entry_sol)],
+    ["Entry fee", formatSol(position.entry_fee_sol)],
+    ["Remaining basis", formatSol(position.remaining_cost_basis_sol)],
+    ["Holding duration", displayDuration(position.holding_seconds)],
+    ["Market mark", position.mark_sol === null ? position.mark_status : formatSol(position.mark_sol)],
+    ["Estimated exit (gross)", position.exit_gross_sol === null ? position.quote_status : formatSol(position.exit_gross_sol)],
+    ["Estimated exit (net)", position.exit_net_sol === null ? position.quote_status : formatSol(position.exit_net_sol)],
+    ["Net unrealized", position.net_unrealized_sol === null ? "Unknown" :
+      `${formatSol(position.net_unrealized_sol, true)} / ${displayPercent(position.net_unrealized_pct)}`],
+  ] : [];
+  return (
+    <section className="min-w-0 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+      <h2 className="mb-3 text-sm font-semibold">Active Position</h2>
+      {position ? (
+        <>
+          <h3 className="break-all text-lg font-bold text-slate-100">{position.symbol}</h3>
+          <p className="break-all font-mono text-xs text-slate-400">Mint {position.mint}</p>
+          <p className="break-all font-mono text-xs text-slate-400">Pool {position.pair_address} · {position.dex_id}</p>
+          <dl className="mt-4 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+            {metrics.map(([label, value]) => (
+              <div key={label}>
+                <dt className="text-slate-400">{label}</dt>
+                <dd className="font-mono text-slate-100">{value}</dd>
+              </div>
+            ))}
+          </dl>
+          <div className="mt-4 grid gap-1 border-t border-slate-800 pt-3 text-xs text-slate-400">
+            <p>Protection · {displayStatus(position.protection)}</p>
+            {position.price_status === "DENOMINATION_UNAVAILABLE" &&
+              <p>SOL denomination unavailable for the pinned pool.</p>}
+            {position.assessment && <p>Assessment · {displayStatus(position.assessment.action)}{position.assessment.stale ? " (stale)" : ""}</p>}
+            {position.mark_observed_at && (
+              <p>Mark · {displayStatus(position.mark_source ?? "Unknown source")} · {new Date(position.mark_observed_at).toLocaleTimeString()}</p>
+            )}
+            {position.quote_observed_at && (
+              <p>Quote · {displayStatus(position.quote_source ?? "Unknown source")} · {new Date(position.quote_observed_at).toLocaleTimeString()}</p>
+            )}
+          </div>
+        </>
+      ) : <p className="text-xs text-slate-400">No open position selected.</p>}
     </section>
   );
 }

@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { GET, HEAD } from "../src/app/api/adaptive/telemetry/route.ts";
+import { displayPercent, selectLifecycle } from "../src/lib/adaptive-telemetry.ts";
+
+const first = { lifecycle_id: "first", opened_at: "2026-11-30T12:01:00Z" };
+const second = { lifecycle_id: "second", opened_at: "2026-11-30T12:02:00Z" };
+
+test("selection survives refresh and reorder, with a deterministic fallback on close", () => {
+  assert.equal(selectLifecycle([second, first], null), "first");
+  assert.equal(selectLifecycle([first, second], "second"), "second");
+  assert.equal(selectLifecycle([{ ...second }, { ...first }], "second"), "second");
+  assert.equal(selectLifecycle([first], "second"), "first");
+  assert.equal(selectLifecycle([], "first"), null);
+});
+
+test("display preserves known zero and percent units", () => {
+  assert.equal(displayPercent(0), "0.00%");
+  assert.equal(displayPercent(12.5), "+12.50%");
+  assert.equal(displayPercent(-4.5), "-4.50%");
+  assert.equal(displayPercent(null), "Unknown");
+});
+
+test("proxy requests only the fixed read-only upstream", async (t) => {
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "http://127.0.0.1:8002/api/adaptive/telemetry");
+    assert.equal(options.method, "GET");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.cache, "no-store");
+    return Response.json({ mode: "fixture" });
+  });
+  const response = await GET(new Request("http://local/api/adaptive/telemetry?path=/api/admin"));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.deepEqual(await response.json(), { mode: "fixture" });
+  assert.equal(HEAD().status, 405);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("proxy hides upstream errors and supports unavailable status", async (t) => {
+  const mock = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("private failure");
+  });
+  for (const result of [undefined, () => new Response("private error", { status: 401 }),
+    () => new Response("invalid JSON")]) {
+    if (result) mock.mock.mockImplementation(result);
+    const response = await GET();
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { detail: "Adaptive paper telemetry unavailable" });
+  }
+});

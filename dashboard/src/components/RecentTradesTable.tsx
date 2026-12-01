@@ -14,6 +14,7 @@ const PAGE_SIZE = 7;
 interface Props {
   trades: ClosedTrade[];
   summary?: ClosedTradesSummary;
+  historyLabel?: string;
 }
 
 function getWinRateBadgeStyle(winRatePct: number | null, knownTrades: number): string {
@@ -29,7 +30,7 @@ function getWinRateBadgeStyle(winRatePct: number | null, knownTrades: number): s
   return "border-rose-500/40 bg-rose-500/15 text-rose-300";
 }
 
-export function RecentTradesTable({ trades, summary }: Props) {
+export function RecentTradesTable({ trades, summary, historyLabel }: Props) {
   const [page, setPage] = useState(1);
 
   const totalPages = Math.max(1, Math.ceil(trades.length / PAGE_SIZE));
@@ -66,14 +67,14 @@ export function RecentTradesTable({ trades, summary }: Props) {
   const wrStyle = getWinRateBadgeStyle(winRatePct, knownTrades);
 
   return (
-    <section className="rounded-2xl border border-slate-800/80 bg-slate-900/60">
+    <section className="min-w-0 rounded-2xl border border-slate-800/80 bg-slate-900/60">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 px-5 py-3.5">
         <div>
           <h2 className="text-sm font-semibold text-slate-100">
             Recent Closed Trades
           </h2>
           <p className="text-xs text-slate-400">
-            Session history from DuckDB (up to 100 newest-first)
+            {historyLabel ?? "Session history from DuckDB (up to 100 newest-first)"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -130,7 +131,7 @@ export function RecentTradesTable({ trades, summary }: Props) {
 
                 return (
                   <tr
-                    key={`${t.mint}-${t.closed_at}-${startIdx + idx}`}
+                    key={t.lifecycle_id ?? `${t.mint}-${t.closed_at}-${startIdx + idx}`}
                     className="hover:bg-slate-800/30"
                   >
                     <td className="px-4 py-3">
@@ -168,8 +169,9 @@ export function RecentTradesTable({ trades, summary }: Props) {
                         <>
                           {formatSol(t.pnl_sol, true)}{" "}
                           <span className="text-[11px] font-normal">
-                            ({(t.pnl_pct ?? 0) > 0 ? "+" : ""}
-                            {(t.pnl_pct ?? 0).toFixed(2)}%)
+                            {t.pnl_pct === null
+                              ? "(unknown %)"
+                              : `(${t.pnl_pct > 0 ? "+" : ""}${t.pnl_pct.toFixed(2)}%)`}
                           </span>
                         </>
                       ) : (

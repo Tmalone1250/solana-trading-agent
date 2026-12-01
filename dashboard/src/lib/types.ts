@@ -72,6 +72,7 @@ export interface WatchlistSlot {
 }
 
 export interface ClosedTrade {
+  lifecycle_id?: string | null;
   symbol: string;
   mint: string;
   entry_sol: number | null;

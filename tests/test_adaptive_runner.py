@@ -63,7 +63,7 @@ class Market(MockProvider):
             self.calls.append(request)
             return httpx.Response(200, json=[
                 {"chainId": "solana", "baseToken": {"address": mint, "symbol": "TEST"},
-                 "pairAddress": self.pools[mint], "dexId": "raydium", "priceNative": "0.1",
+                 "quoteToken": {"address": SOL_MINT}, "pairAddress": self.pools[mint], "dexId": "raydium", "priceNative": "0.1",
                  "liquidity": {"usd": 50000}, "txns": {"m5": {"buys": 10, "sells": 10}},
                  "pairCreatedAt": int((self.clock() - timedelta(minutes=2)).timestamp() * 1000),
                  **self.overrides.get(mint, {})}
@@ -220,6 +220,7 @@ async def test_late_and_superseded_entry_cannot_buy(make):
         work(runner)
         await runner.discover_once()
         await asyncio.wait_for(started.wait(), 1)
+        original_pool = market.pools[MINTS[0]]
         market.pools[MINTS[0]] = address(80)
         clock.advance()
         await runner.discover_once()
@@ -229,6 +230,7 @@ async def test_late_and_superseded_entry_cannot_buy(make):
         assert any(e["status"] == "STALE_ADVICE" for e in runner.history)
         started.clear()
         release.clear()
+        market.pools[MINTS[0]] = original_pool
         clock.advance()
         await runner.discover_once()
         await asyncio.wait_for(started.wait(), 1)
@@ -504,3 +506,175 @@ async def test_expired_emergency_evidence_cannot_settle_even_if_quote_is_fresh(m
         assert any(e.get("error") == "EXIT_EVIDENCE_EXPIRED" for e in runner.history)
     finally:
         await runner.stop()
+
+
+@pytest.mark.parametrize("override", [
+    {"quoteToken": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"}},
+    {"quoteToken": {"address": address(99), "symbol": "SOL"}},
+    {"quoteToken": {"symbol": "SOL"}},
+    {"quoteToken": None},
+    {"quoteToken": SOL_MINT},
+    {"quoteToken": {"address": f" {SOL_MINT}"}},
+    {"chainId": "ethereum"},
+    {"baseToken": {"address": address(99)}},
+    {"priceNative": "NaN"},
+    {"priceNative": "0"},
+])
+@pytest.mark.asyncio
+async def test_entry_requires_valid_sol_price_provenance(make, override):
+    runner, market, model, _ = make(entry="ENTER")
+    try:
+        market.discovered = MINTS[:1]
+        market.overrides[MINTS[0]] = override
+        work(runner)
+        await runner.discover_once()
+        await runner.jobs.join()
+        assert model.inputs == []
+        assert not runner.runtime.portfolio()["chart_positions"]
+        assert not any(r.url.path == "/swap/v2/order" for r in market.calls)
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize("override, status", [
+    ({"quoteToken": {"address": address(99), "symbol": "SOL"}}, "DENOMINATION_UNAVAILABLE"),
+    ({"quoteToken": {}}, "DENOMINATION_UNAVAILABLE"),
+    ({"quoteToken": "SOL"}, "DENOMINATION_UNAVAILABLE"),
+    ({"dexId": "orca"}, "MARK_UNAVAILABLE"),
+    ({"pairAddress": address(99)}, "MARK_UNAVAILABLE"),
+    ({"priceNative": "Infinity"}, "PRICE_UNAVAILABLE"),
+])
+@pytest.mark.asyncio
+async def test_invalid_market_cannot_trigger_stop_or_patch_ledger(make, override, status):
+    runner, market, model, clock = make(entry="ENTER")
+    try:
+        await entries(runner, market, 1)
+        before = runner.runtime.portfolio()
+        market.overrides[MINTS[0]] = {"priceNative": 0.001, **override}
+        clock.advance()
+        await runner.monitor_once()
+        await drain(runner.monitoring)
+        await drain(runner.previews)
+        await runner.jobs.join()
+        row, = runner.snapshot()["positions"]
+        assert row["mark_sol"] is None
+        assert row["protection"] == status
+        assert runner.runtime.portfolio() == before
+        assert not any(e["status"] == "EXIT_DISPATCH" for e in runner.history)
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize("independent_flow", [False, True])
+@pytest.mark.asyncio
+async def test_unavailable_denomination_keeps_quote_backed_exit_paths(make, independent_flow):
+    runner, market, model, clock = make(entry="ENTER")
+    try:
+        await entries(runner, market, 1)
+        mint = MINTS[0]
+        market.overrides[mint] = {"quoteToken": None, "priceNative": 0.001}
+        market.audits[mint] = {"isSus": True}
+        if independent_flow:
+            market.overrides[mint]["txns"] = {"m5": {"buys": 1, "sells": 20}}
+        else:
+            model.position = "EXIT"
+        for _ in range(2 if independent_flow else 1):
+            clock.advance(5)
+            await runner.monitor_once()
+            await drain(runner.monitoring)
+            await runner.jobs.join()
+            await drain(runner.exits)
+        assert not runner.snapshot()["positions"]
+        assert len(runner.snapshot()["closed_trades"]) == 1
+        assert not any(row.get("protection") == "HARD_STOP" for row in runner.positions.values())
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_reads_snapshot_and_preserves_freshness(make, monkeypatch):
+    from adaptive_telemetry import PATH, create_adaptive_telemetry_app
+
+    runner, market, model, clock = make(entry="ENTER")
+    try:
+        transport = httpx.ASGITransport(app=create_adaptive_telemetry_app(runner))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            empty = (await client.get(PATH)).json()
+            assert empty["open_count"] == 0
+            assert empty["net_unrealized_sol"] == 0
+            assert empty["portfolio_net_exit_value_sol"] == empty["cash_sol"]
+            await entries(runner, market, 2)
+            clock.advance()
+            await runner.monitor_once()
+            await drain(runner.monitoring)
+            await drain(runner.previews)
+            await runner.jobs.join()
+            calls = len(market.calls)
+            counts = len(model.inputs)
+            before = runner.runtime.portfolio()
+            with monkeypatch.context() as guard:
+                db = runner.runtime._db
+                read_state = db.get_state
+
+                def read_only(*, persist_daily_rollover=True):
+                    assert persist_daily_rollover is False
+                    return read_state(persist_daily_rollover=False)
+
+                def deny_write(*args, **kwargs):
+                    pytest.fail("Telemetry attempted a ledger write")
+
+                guard.setattr(db, "get_state", read_only)
+                guard.setattr(db, "update_lane_positions_only", deny_write)
+                guard.setattr(db, "apply_trade_settlement", deny_write)
+                response = await client.get(PATH)
+                assert response.status_code == 200
+                assert response.headers["cache-control"] == "no-store"
+                payload = response.json()
+                assert payload["open_count"] == 2
+                assert payload["nominal_exposure_sol"] == pytest.approx(0.2)
+                assert payload["positions"][0]["mark_sol"] == pytest.approx(0.1)
+                assert payload["positions"][0]["exit_gross_sol"] == pytest.approx(0.12)
+                assert payload["positions"][0]["exit_net_sol"] == pytest.approx(0.119)
+                assert payload["positions"][0]["net_unrealized_pct"] == pytest.approx(100 * 0.018 / 0.101)
+                assert "history" not in payload and "candidates" not in payload
+                first, other = payload["positions"]
+                runner.positions[other["lifecycle_id"]].pop("quote")
+                partial = (await client.get(PATH)).json()
+                assert partial["valuation_coverage"] == "partial"
+                assert partial["net_unrealized_sol"] is None
+                assert partial["portfolio_net_exit_value_sol"] is None
+                clock.advance(11)
+                stale = (await client.get(PATH)).json()
+                assert stale["valuation_coverage"] == "unavailable"
+                assert stale["positions"][0]["mark_status"] == "stale"
+                assert stale["positions"][0]["quote_status"] == "stale"
+                assert stale["positions"][0]["quote_observed_at"] == first["quote_observed_at"]
+                assert stale["positions"][0]["mark_sol"] is None
+                assert stale["positions"][0]["exit_net_sol"] is None
+                assert (await client.post(PATH)).status_code == 405
+                assert (await client.get("/api/admin")).status_code == 404
+            assert runner.runtime.portfolio() == before
+            assert len(market.calls) == calls
+            assert len(model.inputs) == counts
+            model.position = "EXIT"
+            await runner.monitor_once()
+            await drain(runner.monitoring)
+            await runner.jobs.join()
+            await drain(runner.exits)
+            closed = (await client.get(PATH)).json()["closed_trades"]
+            assert len(closed) == 2
+            assert len({row["lifecycle_id"] for row in closed}) == 2
+            assert all(row["net_pnl_known"] and row["strategy"] == "ADAPTIVE_PAPER" for row in closed)
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_fails_closed_without_source():
+    from adaptive_telemetry import PATH, create_adaptive_telemetry_app
+
+    transport = httpx.ASGITransport(app=create_adaptive_telemetry_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(PATH)
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Adaptive paper telemetry unavailable"}
