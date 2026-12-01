@@ -1,0 +1,263 @@
+"""Fixed provider contracts over injected fixtures. No network adapter is available."""
+
+import asyncio
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
+from inspect import iscoroutinefunction
+import json
+import math
+import re
+from uuid import UUID
+
+import httpx
+
+from adaptive_budget import EVIDENCE_PROFILE, AttemptDenied
+from adaptive_quote import MAX_ATOMIC, CandidateQuoteRejected
+from state import is_valid_pool_address
+
+RPC_ORIGIN = "https://api.mainnet.solana.com/"
+_ENDPOINTS = {
+    "gecko": ("gecko", "GET", "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools"),
+    "pinned_market": ("dexscreener", "GET", "https://api.dexscreener.com/latest/dex/pairs/solana/"),
+    "token_search": ("jupiter", "GET", "https://api.jup.ag/tokens/v2/search"),
+    "order": ("jupiter", "GET", "https://api.jup.ag/swap/v2/order"),
+    "decision": ("gemini", "POST", "https://generativelanguage.googleapis.com/v1beta/decisions"),
+    "rpc": ("rpc", "POST", RPC_ORIGIN),
+}
+
+
+class FixtureTransportRejected(CandidateQuoteRejected):
+    """A sanitized request or response failure at the offline fixture boundary."""
+
+
+@dataclass(frozen=True)
+class FixtureKeys:
+    jupiter: str = field(repr=False)
+    gemini: str = field(repr=False)
+
+    def __post_init__(self):
+        if not all(
+            type(key) is str and re.fullmatch(r"fixture-[A-Za-z0-9_-]{1,64}", key)
+            for key in (self.jupiter, self.gemini)
+        ) or self.jupiter == self.gemini:
+            raise ValueError("DISTINCT_PROVIDER_FIXTURE_KEYS_REQUIRED")
+
+
+def retry_seconds(header, now):
+    if header and len(header) <= 128:
+        if header.isascii() and header.isdecimal():
+            return int(header)
+        try:
+            when = parsedate_to_datetime(header)
+            if when.utcoffset() is not None:
+                return max(0, (when - now).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return 60
+
+
+def _unique_fields(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise FixtureTransportRejected("FIXTURE_DUPLICATE_KEY")
+    return value
+
+
+def _not_finite(_):
+    raise FixtureTransportRejected("FIXTURE_NONSTANDARD_NUMBER")
+
+
+def _finite_float(text):
+    result = float(text)
+    return result if math.isfinite(result) else _not_finite(text)
+
+
+def _decode(body):
+    try:
+        return json.loads(
+            body.decode("utf-8"), object_pairs_hook=_unique_fields,
+            parse_constant=_not_finite, parse_float=_finite_float,
+        )
+    except UnicodeDecodeError:
+        raise FixtureTransportRejected("FIXTURE_ENCODING_INVALID") from None
+    except (ValueError, RecursionError) as exc:
+        if isinstance(exc, FixtureTransportRejected):
+            raise
+        raise FixtureTransportRejected("FIXTURE_JSON_SYNTAX") from None
+
+
+def _valid_decision(body):
+    from adaptive_runner import ENTRY
+
+    if type(body) is not dict or body.keys() != {"model", "input", "questions"} or (
+        body["model"] != "gemini-decision-1" or type(body["input"]) is not str
+        or type(body["questions"]) is not dict or len(body["questions"]) != 1
+    ):
+        return False
+    (key, question), = body["questions"].items()
+    try:
+        context = _decode(body["input"].encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+    collection = context.get("collection_id") if type(context) is dict else None
+    return (
+        re.fullmatch(r"entry_[0-9a-f]{32}", key)
+        and type(collection) is str and collection.replace("-", "") == key[6:]
+        and type(context.get("version")) is int and context["version"] > 0
+        and type(question) is dict and question.keys() == {"type", "instructions", "criteria"}
+        and question["type"] == "choice" and type(question["instructions"]) is str
+        and type(question["criteria"]) is dict and set(question["criteria"]) == set(ENTRY)
+        and all(type(description) is str for description in question["criteria"].values())
+    )
+
+
+def _valid_rpc(body, request_id):
+    if type(body) is not dict or body.keys() != {"jsonrpc", "method", "params", "id"} or (
+        type(request_id) is not UUID or not request_id.int
+        or body["jsonrpc"] != "2.0" or body["id"] != str(request_id)
+        or type(body["params"]) is not list
+    ):
+        return False
+    params = body["params"]
+    if body["method"] == "getBlockTime":
+        return len(params) == 1 and type(params[0]) is int and 0 < params[0] < 2**64
+    if body["method"] != "getAccountInfo" or len(params) != 2 or not is_valid_pool_address(params[0]):
+        return False
+    options = params[1]
+    return (
+        type(options) is dict and options.keys() <= {"encoding", "commitment", "minContextSlot"}
+        and options.get("encoding") == "base64" and options.get("commitment") == "finalized"
+        and ("minContextSlot" not in options or type(options["minContextSlot"]) is int
+             and 0 < options["minContextSlot"] < 2**64)
+    )
+
+
+def _valid_query(endpoint, params):
+    if type(params) is not dict:
+        return False
+    if endpoint == "gecko":
+        return params == {"include": "base_token"}
+    if endpoint == "token_search":
+        return params.keys() == {"query"} and is_valid_pool_address(params["query"])
+    if endpoint == "order":
+        if params.keys() != {"inputMint", "outputMint", "amount"}:
+            return False
+        source, sink, amount = (params[key] for key in ("inputMint", "outputMint", "amount"))
+        return (
+            is_valid_pool_address(source) and is_valid_pool_address(sink, mint=source)
+            and type(amount) is str and re.fullmatch(r"[1-9][0-9]{0,18}", amount)
+            and int(amount) <= MAX_ATOMIC
+        )
+    return not params
+
+
+class FixtureContractTransport:
+    """Build only fixed HTTPS requests and deliver them to a supplied mock handler."""
+
+    def __init__(self, handler, keys):
+        if type(keys) is not FixtureKeys or not (
+            iscoroutinefunction(handler) or iscoroutinefunction(getattr(handler, "__call__", None))
+        ):
+            raise TypeError("OFFLINE_PROVIDER_FIXTURE_REQUIRED")
+        self._mock = httpx.MockTransport(handler)
+        self._keys = keys
+        self._rpc_slots: dict[tuple[UUID, UUID], int] = {}
+
+    async def request(
+        self, budget, clock, endpoint, *, params, protection=False, pool=None,
+        body=None, request_id=None, account_request_id=None,
+    ):
+        if type(endpoint) is not str or endpoint not in _ENDPOINTS or budget.profile != EVIDENCE_PROFILE:
+            raise FixtureTransportRejected("FIXTURE_ENDPOINT_OUT_OF_SCOPE")
+        if not _valid_query(endpoint, params) or type(protection) is not bool or (
+            protection and endpoint not in ("order", "pinned_market")
+        ):
+            raise FixtureTransportRejected("FIXTURE_REQUEST_OUT_OF_SCOPE")
+        if (endpoint == "pinned_market" and not is_valid_pool_address(pool)) or (
+            endpoint != "pinned_market" and pool is not None
+        ):
+            raise FixtureTransportRejected("FIXTURE_REQUEST_OUT_OF_SCOPE")
+        provider, method, url = _ENDPOINTS[endpoint]
+        if method == "POST":
+            limit = 512 if endpoint == "rpc" else 8192
+            if type(body) is not bytes or not 1 <= len(body) <= limit:
+                raise FixtureTransportRejected("FIXTURE_REQUEST_OUT_OF_SCOPE")
+            decoded = _decode(body)
+            valid = _valid_rpc(decoded, request_id) if endpoint == "rpc" else _valid_decision(decoded)
+            if not valid:
+                raise FixtureTransportRejected("FIXTURE_REQUEST_OUT_OF_SCOPE")
+        elif body is not None:
+            raise FixtureTransportRejected("FIXTURE_REQUEST_OUT_OF_SCOPE")
+        if request_id is not None and (
+            type(request_id) is not UUID or not request_id.int
+            or endpoint not in ("rpc", "pinned_market", "token_search")
+        ):
+            raise FixtureTransportRejected("FIXTURE_REQUEST_OUT_OF_SCOPE")
+        if endpoint == "rpc" and decoded["method"] == "getBlockTime":
+            if (
+                type(account_request_id) is not UUID or account_request_id == request_id
+                or self._rpc_slots.pop((budget.session_id, account_request_id), None) != decoded["params"][0]
+            ):
+                raise FixtureTransportRejected("FIXTURE_RPC_CONTEXT_MISMATCH")
+        elif account_request_id is not None:
+            raise FixtureTransportRejected("FIXTURE_REQUEST_OUT_OF_SCOPE")
+        if pool is not None:
+            url += pool
+        headers = {"Accept-Encoding": "identity"}
+        if provider == "jupiter":
+            headers["x-api-key"] = self._keys.jupiter
+        elif provider == "gemini":
+            headers["x-goog-api-key"] = self._keys.gemini
+        if method == "POST":
+            headers["Content-Type"] = "application/json"
+        if request_id is not None and endpoint != "rpc":
+            headers["X-Chibi-Fixture-Request-ID"] = str(request_id)
+        budget.charge(provider, protection=protection)
+        response_limit = 2_000_000 if endpoint == "rpc" else 128 * 1024
+        deadline = asyncio.get_running_loop().time() + 3
+        try:
+            async with asyncio.timeout_at(deadline):
+                async with httpx.AsyncClient(
+                    transport=self._mock, trust_env=False, follow_redirects=False, verify=True,
+                ) as client, client.stream(
+                    method, url, params=params or None, headers=headers, content=body,
+                ) as response:
+                    if response.status_code == 429:
+                        wait = retry_seconds(response.headers.get("Retry-After"), clock())
+                        budget.backoff(provider, wait)
+                        raise FixtureTransportRejected("FIXTURE_RATE_LIMITED")
+                    if 300 <= response.status_code < 400:
+                        raise FixtureTransportRejected("FIXTURE_REDIRECT_DENIED")
+                    if response.status_code != 200:
+                        raise FixtureTransportRejected("FIXTURE_HTTP_UNAVAILABLE")
+                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                        raise FixtureTransportRejected("FIXTURE_CONTENT_ENCODING_UNSUPPORTED")
+                    received = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(received) + len(chunk) > response_limit:
+                            raise FixtureTransportRejected("FIXTURE_BODY_LIMIT")
+                        received.extend(chunk)
+                    result = _decode(received)
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise FixtureTransportRejected("FIXTURE_TIMEOUT")
+                    if endpoint == "rpc" and decoded["method"] == "getAccountInfo":
+                        self._remember_context(result, budget.session_id, request_id)
+                    return result
+        except (TimeoutError, httpx.TimeoutException):
+            raise FixtureTransportRejected("FIXTURE_TIMEOUT") from None
+        except (FixtureTransportRejected, AttemptDenied):
+            raise
+        except Exception:
+            raise FixtureTransportRejected("FIXTURE_TRANSPORT_UNAVAILABLE") from None
+
+
+    def _remember_context(self, payload, session_id, request_id):
+        if type(payload) is not dict or (
+            payload.get("jsonrpc") != "2.0" or payload.get("id") != str(request_id) or "error" in payload
+        ):
+            return
+        result = payload.get("result")
+        context = result.get("context") if type(result) is dict else None
+        slot = context.get("slot") if type(context) is dict else None
+        if type(slot) is int and 0 < slot < 2**64:
+            self._rpc_slots[session_id, request_id] = slot

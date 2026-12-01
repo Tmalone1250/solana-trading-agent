@@ -15,10 +15,11 @@ from uuid import UUID, uuid4
 import httpx
 
 from adaptive_budget import EVIDENCE_PROFILE
-from adaptive_quote_transport import _retry_seconds
+from adaptive_contract_transport import (
+    RPC_ORIGIN as ORIGIN, FixtureContractTransport, FixtureTransportRejected, retry_seconds as _retry_seconds,
+)
 from state import is_valid_pool_address
 
-ORIGIN = "https://api.mainnet.solana.com/"
 LEGACY_SPL = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 MAX_BYTES = 2_000_000
 
@@ -101,7 +102,27 @@ def _invalid_constant(_):
     raise MintEvidenceRejected("NONSTANDARD_CONSTANT")
 
 
-async def _rpc(transport, budget, method, params, request_id):
+async def _rpc(transport, budget, method, params, request_id, *, account_request_id=None):
+    if type(transport) is FixtureContractTransport:
+        body = json.dumps({"jsonrpc": "2.0", "id": str(request_id), "method": method, "params": params}).encode()
+        try:
+            data = await transport.request(
+                budget, budget._utc, "rpc", params={}, body=body, request_id=request_id,
+                account_request_id=account_request_id,
+            )
+        except FixtureTransportRejected as exc:
+            raise MintEvidenceRejected(str(exc)) from None
+    else:
+        data = await _legacy_mock_rpc(transport, budget, method, params, request_id)
+    if (
+        not isinstance(data, dict) or data.get("jsonrpc") != "2.0" or data.get("id") != str(request_id)
+        or "error" in data or "result" not in data
+    ):
+        raise MintEvidenceRejected("RPC_ENVELOPE_INVALID")
+    return data["result"]
+
+
+async def _legacy_mock_rpc(transport, budget, method, params, request_id):
     if type(transport) is not httpx.MockTransport or budget.profile != EVIDENCE_PROFILE:
         raise MintEvidenceRejected("OFFLINE_EVIDENCE_CAPABILITY_REQUIRED")
     budget.charge("rpc")
@@ -129,12 +150,7 @@ async def _rpc(transport, budget, method, params, request_id):
         raise MintEvidenceRejected("JSON_SYNTAX") from None
     except (TimeoutError, httpx.HTTPError):
         raise MintEvidenceRejected("RPC_TRANSPORT_UNAVAILABLE") from None
-    if (
-        not isinstance(data, dict) or data.get("jsonrpc") != "2.0" or data.get("id") != str(request_id)
-        or "error" in data or "result" not in data
-    ):
-        raise MintEvidenceRejected("RPC_ENVELOPE_INVALID")
-    return data["result"]
+    return data
 
 
 def _mint_layout(result, floor, expected_decimals, *, observe_authorities):
@@ -167,7 +183,7 @@ def _mint_layout(result, floor, expected_decimals, *, observe_authorities):
 
 async def collect_mint_fixture(transport, budget, clock, *, mint, decimals, slot_floor=0, _record_authority=None):
     """Evaluate only explicitly injected mock payloads. Real network is unreachable."""
-    if type(transport) is not httpx.MockTransport or budget.profile != EVIDENCE_PROFILE:
+    if type(transport) not in (httpx.MockTransport, FixtureContractTransport) or budget.profile != EVIDENCE_PROFILE:
         raise MintEvidenceRejected("OFFLINE_EVIDENCE_CAPABILITY_REQUIRED")
     if (
         not is_valid_pool_address(mint) or type(decimals) is not int or not 0 <= decimals <= 255
@@ -189,7 +205,9 @@ async def collect_mint_fixture(transport, budget, clock, *, mint, decimals, slot
         raise MintEvidenceRejected("ACTIVE_MINT_OR_FREEZE_AUTHORITY")
     if clock().elapsed_from(started) > 60:
         raise MintEvidenceRejected("ACCOUNT_EVIDENCE_STALE")
-    block_time = await _rpc(transport, budget, "getBlockTime", [slot], block_id)
+    block_time = await _rpc(
+        transport, budget, "getBlockTime", [slot], block_id, account_request_id=account_id,
+    )
     if type(block_time) is not int:
         raise MintEvidenceRejected("ESTIMATED_SLOT_TIME_INVALID")
     try:

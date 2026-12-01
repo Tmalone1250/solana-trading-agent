@@ -25,12 +25,15 @@ from pydantic import (
 
 from adaptive_adverse_store import SCHEMA as EVIDENCE_SAFETY_SCHEMA, AdverseStore
 from adaptive_budget import EVIDENCE_PROFILE, SYNTHETIC_PROFILE, AttemptDenied, CandidateBudget
+from adaptive_contract_transport import FixtureContractTransport
 from adaptive_evidence_safety import EntrySafetyEvidence, EvidenceSafety
 from adaptive_mint_evidence import ClockEvidence
 from adaptive_candidate_settlement import (
     NETWORK_FEE_SOL, BoundCandidateQuote, SettlementIdentity, SyntheticSafety, check_entry_quote,
 )
-from adaptive_quote_transport import fetch_candidate_quote, fetch_pinned_market
+from adaptive_quote_transport import (
+    candidate_observation, fetch_candidate_quote, fetch_gemini_entry, fetch_pinned_market,
+)
 from adaptive_quote import CandidateQuote, validate_metis_candidate
 from config import LAMPORTS_PER_SOL, SOL_MINT, AgentConfig
 from breakout_ignition import normalize_and_filter_candles
@@ -214,6 +217,7 @@ class AdaptivePaperRuntime:
 
     _budget_profile = SYNTHETIC_PROFILE
     _evidence_safety = None
+    _contract_fixture = None
 
     def __init__(
         self, config_path: Path, db_path: Path, *, handler, resume: bool = False,
@@ -267,6 +271,10 @@ class AdaptivePaperRuntime:
     @property
     def _candidate(self):
         return self.profile.quote_policy == "metis_candidate"
+
+    @property
+    def _candidate_transport(self):
+        return self._contract_fixture or self._transport
 
     @property
     def _network_fee(self):
@@ -692,7 +700,7 @@ class AdaptivePaperRuntime:
 
     async def _protection_market(self, position):
         return await fetch_pinned_market(
-            self._transport, self._candidate_budget, self._clock, protection=True,
+            self._candidate_transport, self._candidate_budget, self._clock, protection=True,
             pool=position["pair_address"], mint=position["mint"], dex=position["dex_id"],
         )
 
@@ -724,7 +732,7 @@ class AdaptivePaperRuntime:
             raise AdaptiveRejected("INVALID_CANDIDATE_CLOCK")
         try:
             response = await fetch_candidate_quote(
-                self._transport, self._candidate_budget, self._clock,
+                self._candidate_transport, self._candidate_budget, self._clock,
                 input_mint=input_mint, output_mint=output_mint, amount=order.amount_atomic,
                 protection=protection,
             )
@@ -1008,11 +1016,16 @@ class AdaptivePaperRuntime:
                 safety_record = safety.as_record()
                 safety_record["approval_monotonic"] = entry_snapshot.evidence_clock.monotonic
                 safety_record["evidence_version"] = entry_snapshot.evidence.evidence_version
+                if self._contract_fixture is not None:
+                    safety_record["decision_key"] = f"entry_{safety.ticket.hex}"
+                    safety_record["decision"] = "ENTER"
             elif safety is not None:
                 safety_record = safety.model_dump(mode="json")
             quote_evidence = candidate.evidence(safety_record, pnl_delta)
             if self._evidence_safety is not None:
                 quote_evidence["runtime_profile"] = EVIDENCE_PROFILE
+            if self._contract_fixture is not None:
+                quote_evidence["transport_provenance"] = "fixed_endpoint_offline_fixture"
             impact = str(candidate.quote.impact_pct)
         else:
             quote_evidence = {
@@ -1059,6 +1072,14 @@ class AdaptivePaperRuntime:
         )
 
 
+@dataclass
+class _PendingAssessment:
+    version: int
+    evidence: EntrySafetyEvidence
+    requested: bool = False
+    action: str | None = None
+
+
 class EvidencePaperRuntime(AdaptivePaperRuntime):
     """Explicit mock-only paper profile, unavailable through the existing startup paths."""
 
@@ -1066,7 +1087,8 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
 
     def __init__(
         self, config_path, db_path, *, handler, clock, monotonic_clock, clock_synchronized,
-        safety_directory: Path, owner: UUID, min_liquidity_usd, historical_fixture=None, resume=False,
+        safety_directory: Path, owner: UUID, min_liquidity_usd, historical_fixture=None,
+        fixture_keys=None, resume=False,
     ):
         if not all(callable(source) for source in (handler, clock, monotonic_clock, clock_synchronized)):
             raise TypeError("Explicit offline fixture handler and clock inputs required")
@@ -1083,6 +1105,12 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
         if not minimum.is_finite() or minimum <= 0:
             raise ValueError("Expected a positive finite liquidity minimum")
         self._ownership = (EVIDENCE_SAFETY_SCHEMA, EVIDENCE_PROFILE, str(safety_directory), str(owner), str(minimum))
+        self._liquidity_minimum = minimum
+        self._pending_assessments: dict[str, _PendingAssessment] = {}
+        self._assessment_version = 0
+        if fixture_keys is not None:
+            self._contract_fixture = FixtureContractTransport(handler, fixture_keys)
+            self._ownership += ("fixed-endpoint-fixture-v1",)
         self._safety_store = None
         if not resume:
             self._safety_store = AdverseStore(safety_directory, owner)
@@ -1117,8 +1145,11 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
             if self._safety_store is not None:
                 self._safety_store.close()
 
-    async def collect_and_approve(self, *, mint, pool, dex):
-        """Create an approval only from evidence gathered by this runtime."""
+    def _discard_owned_entry(self, mint):
+        self._approvals.pop(mint, None)
+        self._pending_assessments.pop(mint, None)
+
+    async def _collect_for_assessment(self, *, mint, pool, dex):
         with self._db._lock:
             self._candidate_loss_check()
             self._require_candidate_entry_reserve()
@@ -1126,10 +1157,76 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
         with self._db._lock:
             self._evidence_safety.finish(evidence)
             self._require_candidate_entry_reserve()
-            now = self._evidence_safety.entry_clock()
+            self._evidence_safety.check_current(evidence)
+            version = max(self._assessment_version, self._evidence_versions.get(mint, 0)) + 1
+            self._assessment_version = version
+            pending = _PendingAssessment(version, evidence)
+            self._pending_assessments[mint] = pending
+            return evidence.ticket, version, self._assessment_context(pending)
+
+    @staticmethod
+    def _assessment_context(pending):
+        evidence = pending.evidence
+        context = candidate_observation(evidence.token, evidence.market, "offline_real_contract_fixture")
+        context.update({
+            "version": pending.version, "collection_id": str(evidence.ticket),
+            "context_slot": evidence.mint.slot, "estimated_slot_time": evidence.mint.block_time.isoformat(),
+            "actual_chain_state_age": None, "upstream_market_age": None,
+            "safety_status": "VALID_BOUNDED", "historical_supplemental_status": evidence.historical,
+        })
+        return context
+
+    def _assessment(self, mint, ticket, version):
+        pending = self._pending_assessments.get(mint)
+        if pending is None or pending.version != version or pending.evidence.ticket != ticket:
+            raise AdaptiveRejected("ASSESSMENT_SUPERSEDED")
+        return pending, self._evidence_safety.check_current(pending.evidence)
+
+    async def _request_assessment(self, mint, ticket, version):
+        with self._db._lock:
+            pending, _ = self._assessment(mint, ticket, version)
+            if self._contract_fixture is None or pending.requested:
+                raise AdaptiveRejected("KEYED_ASSESSMENT_UNAVAILABLE")
+            pending.requested = True
+            context = self._assessment_context(pending)
+        action = await fetch_gemini_entry(
+            self._contract_fixture, self._candidate_budget, self._clock,
+            key=f"entry_{ticket.hex}", evidence=context,
+        )
+        with self._db._lock:
+            if self._pending_assessments.get(mint) is pending:
+                pending.action = action
+        return action
+
+    def _require_current_assessment(self, mint, ticket, version):
+        with self._db._lock:
+            self._assessment(mint, ticket, version)
+
+    def _discard_assessment(self, mint, ticket):
+        with self._db._lock:
+            pending = self._pending_assessments.get(mint)
+            if pending is not None and pending.evidence.ticket == ticket:
+                self._pending_assessments.pop(mint)
+
+    def _forget_assessment_approval(self, mint, version):
+        with self._db._lock:
+            approval = self._approvals.get(mint)
+            if approval is not None and approval.evidence.evidence_version == version:
+                self._approvals.pop(mint)
+
+    def _approve_assessment(self, mint, ticket, version):
+        with self._db._lock:
+            self._require_candidate_entry_reserve()
+            self._candidate_loss_check()
+            pending, now = self._assessment(mint, ticket, version)
+            if self._contract_fixture is not None and pending.action != "ENTER":
+                raise AdaptiveRejected("KEYED_ENTER_REQUIRED")
+            self._pending_assessments.pop(mint)
+            evidence = pending.evidence
             approval = EntryApproval(
-                order_id=uuid4(), mint=mint, symbol=evidence.token.symbol or mint, pool=pool, dex=dex,
-                evidence_version=self._evidence_versions.get(mint, 0) + 1,
+                order_id=uuid4(), mint=mint, symbol=evidence.token.symbol or mint,
+                pool=evidence.market.pool, dex=evidence.market.dex,
+                evidence_version=version,
                 amount_atomic=round(self.profile.trade_sol * LAMPORTS_PER_SOL),
                 approved_at=now.utc, price_observed_at=evidence.market.observed_at,
                 price_native=float(evidence.market.price_native), decimals=evidence.token.decimals,
@@ -1139,3 +1236,13 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
             self._validate_approval(snapshot, now.utc)
             self._register_approval(snapshot)
             return approval.model_copy()
+
+    async def collect_and_approve(self, *, mint, pool, dex):
+        """Keep the earlier fixture-only settlement seam available for direct tests."""
+        if self._contract_fixture is not None:
+            raise AdaptiveRejected("KEYED_ASSESSMENT_REQUIRED")
+        ticket, version, _ = await self._collect_for_assessment(mint=mint, pool=pool, dex=dex)
+        try:
+            return self._approve_assessment(mint, ticket, version)
+        finally:
+            self._discard_assessment(mint, ticket)

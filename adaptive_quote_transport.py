@@ -4,7 +4,6 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from email.utils import parsedate_to_datetime
 import json
 import math
 import re
@@ -12,6 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from adaptive_contract_transport import FixtureContractTransport, retry_seconds as _retry_seconds
 from adaptive_quote import MAX_ATOMIC, CandidateQuoteRejected
 from config import SOL_MINT
 from state import is_valid_pool_address
@@ -27,19 +27,6 @@ _ENDPOINTS = {
     "decision": ("gemini", "https://gemini.invalid/v1beta/decisions", set()),
     "pinned_market": ("dexscreener", "https://dexscreener.invalid/latest/dex/pairs/solana/", set()),
 }
-
-
-def _retry_seconds(header, now):
-    if header and len(header) <= 128:
-        if header.isascii() and header.isdecimal():
-            return int(header)
-        try:
-            when = parsedate_to_datetime(header)
-            if when.utcoffset() is not None:
-                return max(0, (when - now).total_seconds())
-        except (ValueError, TypeError, OverflowError):
-            pass
-    return 60
 
 
 def _invalid_constant(_):
@@ -178,6 +165,18 @@ async def fetch_pinned_market(handler, budget, clock, *, pool, mint, dex, protec
     )
 
 
+def candidate_observation(token, market, source):
+    return {
+        "mint": market.mint, "pool": market.pool, "dex": market.dex, "decimals": token.decimals,
+        "metadata": {"symbol": token.symbol, "is_sus": token.is_sus},
+        "price_native": float(market.price_native), "liquidity_usd": float(market.liquidity_usd),
+        "buy_count": market.buys_5m, "sell_count": market.sells_5m,
+        "return_5m_pct": market.return_5m_pct, "return_1h_pct": market.return_1h_pct,
+        "candle_history": None, "social_narrative": None,
+        "price_observed_at": market.observed_at.isoformat(), "observation_source": source,
+    }
+
+
 def _market_decimal(value, *, allow_zero):
     if type(value) in (str, int, float) and len(str(value)) <= 64:
         try:
@@ -229,6 +228,7 @@ async def fetch_gecko_discovery(handler, budget, clock, *, limit):
         dex = relation(relationships, "dex")
         if (
             mint is not None and mint != SOL_MINT and is_valid_pool_address(pool, mint=mint)
+            and (type(handler) is not FixtureContractTransport or item.get("type") == "pool")
             and item.get("id") == f"solana_{pool}"
             and relation(relationships, "quote_token") == f"solana_{SOL_MINT}"
             and isinstance(dex, str) and re.fullmatch(r"[a-z0-9_-]{1,32}", dex)
@@ -315,6 +315,13 @@ async def fetch_gemini_entry(handler, budget, clock, *, key, evidence):
 
 
 async def _request(handler, budget, clock, *, endpoint, params, protection=False, pool=None, mint=None, body=None, request_id=None):
+    if type(handler) is FixtureContractTransport:
+        if mint is not None:
+            raise CandidateQuoteRejected("FIXTURE_ENDPOINT_OUT_OF_SCOPE")
+        return await handler.request(
+            budget, clock, endpoint, params=params, protection=protection, pool=pool,
+            body=body, request_id=request_id,
+        )
     if endpoint not in _ENDPOINTS:
         raise CandidateQuoteRejected("INVALID_PROVIDER_ENDPOINT")
     provider, url, keys = _ENDPOINTS[endpoint]

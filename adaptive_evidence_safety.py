@@ -144,6 +144,7 @@ class EvidenceSafety:
         with self._runtime._db._lock:
             self._clock_failed = True
             self._runtime._approvals.clear()
+            self._runtime._pending_assessments.clear()
 
     def entry_clock(self):
         try:
@@ -160,7 +161,7 @@ class EvidenceSafety:
             "HISTORICAL_RUGGED", "HISTORICAL_DANGER",
         ):
             status = "UNSAFE"
-        elif isinstance(error, AttemptDenied) or "UNAVAILABLE" in str(error) or "RATE_LIMITED" in str(error):
+        elif isinstance(error, AttemptDenied) or "UNAVAILABLE" in str(error) or "RATE_LIMITED" in str(error) or str(error) == "FIXTURE_TIMEOUT":
             status = "UNAVAILABLE"
         else:
             status = "UNKNOWN"
@@ -184,13 +185,13 @@ class EvidenceSafety:
                 if reason := store.veto(mint):
                     raise EvidenceSafetyRejected("UNSAFE", reason)
                 floor = store.begin(ticket)
-                runtime._approvals.pop(mint, None)
+                runtime._discard_owned_entry(mint)
             except (SafetyStoreRejected, MintEvidenceRejected) as exc:
                 raise self._deny(exc) from None
         accepted_slot = None
         try:
             token = await fetch_token_v2_search(
-                runtime._transport, limits, runtime._clock, mint=mint, request_id=token_id,
+                runtime._candidate_transport, limits, runtime._clock, mint=mint, request_id=token_id,
             )
             if type(token) is not TokenV2Evidence or token.mint != mint or type(token.decimals) is not int:
                 raise MintEvidenceRejected("TOKEN_METADATA_INVALID")
@@ -214,7 +215,7 @@ class EvidenceSafety:
                 self._record(ticket, mint, "ACTIVE_MINT_OR_FREEZE_AUTHORITY", observed, evidence_id)
 
             paired = await collect_mint_fixture(
-                runtime._transport, limits, self.clock, mint=mint, decimals=token.decimals,
+                runtime._candidate_transport, limits, self.clock, mint=mint, decimals=token.decimals,
                 slot_floor=floor, _record_authority=record_authority,
             )
             if type(paired) is not PairedMintEvidence:
@@ -223,7 +224,7 @@ class EvidenceSafety:
             accepted_slot = paired.slot
             market_started = self.clock()
             market = await fetch_pinned_market(
-                runtime._transport, limits, lambda: self.clock().utc,
+                runtime._candidate_transport, limits, lambda: self.clock().utc,
                 pool=pool, mint=mint, dex=dex, request_id=market_id,
             )
             if type(market) is not PinnedMarket or (market.mint, market.pool, market.dex) != (mint, pool, dex):
@@ -257,24 +258,19 @@ class EvidenceSafety:
     def finish(self, evidence):
         self._finish(evidence.ticket, evidence.mint.slot)
 
-    def check(self, evidence, approval, approved_clock, *, quote=None):
+    def check_current(self, evidence):
+        """Validate the exact owned observation before assessment, approval and settlement."""
         try:
             if type(evidence) is not EntrySafetyEvidence or (
                 evidence.profile != EVIDENCE_PROFILE or evidence.schema != SCHEMA
                 or evidence.session_id != self._runtime._candidate_budget.session_id or evidence.owner != self._owner
                 or type(evidence.token) is not TokenV2Evidence or type(evidence.market) is not PinnedMarket
-                or type(approved_clock) is not ClockEvidence
-                or evidence.token.mint != approval.mint or evidence.token.decimals != approval.decimals
+                or evidence.token.mint != evidence.market.mint
                 or evidence.token.is_sus not in (None, False)
                 or evidence.market.liquidity_usd < self._min_liquidity
                 or not all(type(ref) is UUID and ref.int for ref in (
                     evidence.ticket, evidence.token_request_id, evidence.market_request_id,
                 ))
-                or (evidence.market.mint, evidence.market.pool, evidence.market.dex)
-                != (approval.mint, approval.pool, approval.dex)
-                or float(evidence.market.price_native) != approval.price_native
-                or evidence.market.observed_at != approval.price_observed_at
-                or approval.approved_at != approved_clock.utc
                 or type(evidence.mint) is not PairedMintEvidence
                 or len({
                     evidence.ticket, evidence.token_request_id, evidence.market_request_id,
@@ -283,7 +279,7 @@ class EvidenceSafety:
                 or not 0 <= evidence.slot_floor <= evidence.mint.slot
             ):
                 raise MintEvidenceRejected("UNTRUSTED_EVIDENCE_APPROVAL")
-            if reason := self._store.veto(approval.mint):
+            if reason := self._store.veto(evidence.token.mint):
                 raise EvidenceSafetyRejected("UNSAFE", reason)
             if evidence.mint.slot != self._store.ready_floor():
                 raise MintEvidenceRejected("EVIDENCE_CONTEXT_SUPERSEDED")
@@ -291,16 +287,35 @@ class EvidenceSafety:
             if (
                 now.elapsed_from(evidence.token_started) > 15
                 or now.elapsed_from(evidence.market_started) > 15
-                or now.elapsed_from(approved_clock) > 15
-                or not 0 <= (now.utc - approval.price_observed_at).total_seconds() <= 15
-                or not 0 <= (now.utc - approval.approved_at).total_seconds() <= 15
+                or not 0 <= (now.utc - evidence.market.observed_at).total_seconds() <= 15
             ):
                 raise MintEvidenceRejected("EVIDENCE_APPROVAL_OR_MARK_STALE")
-            evidence.mint.assert_current(mint=approval.mint, decimals=approval.decimals, clock=now)
-            if quote is not None:
-                now.elapsed_from(ClockEvidence(quote.observed_at, quote.started_at, True))
+            evidence.mint.assert_current(mint=evidence.token.mint, decimals=evidence.token.decimals, clock=now)
             return now
         except (SafetyStoreRejected, MintEvidenceRejected) as exc:
             if isinstance(exc, MintEvidenceRejected) and str(exc) == "CLOCK_DISCONTINUITY":
+                self._invalidate_clock()
+            raise self._deny(exc) from None
+
+    def check(self, evidence, approval, approved_clock, *, quote=None):
+        now = self.check_current(evidence)
+        try:
+            if (
+                type(approved_clock) is not ClockEvidence
+                or evidence.token.decimals != approval.decimals
+                or (evidence.market.mint, evidence.market.pool, evidence.market.dex)
+                != (approval.mint, approval.pool, approval.dex)
+                or float(evidence.market.price_native) != approval.price_native
+                or evidence.market.observed_at != approval.price_observed_at
+                or approval.approved_at != approved_clock.utc
+            ):
+                raise MintEvidenceRejected("UNTRUSTED_EVIDENCE_APPROVAL")
+            if now.elapsed_from(approved_clock) > 15 or not 0 <= (now.utc - approval.approved_at).total_seconds() <= 15:
+                raise MintEvidenceRejected("EVIDENCE_APPROVAL_OR_MARK_STALE")
+            if quote is not None:
+                now.elapsed_from(ClockEvidence(quote.observed_at, quote.started_at, True))
+            return now
+        except MintEvidenceRejected as exc:
+            if str(exc) == "CLOCK_DISCONTINUITY":
                 self._invalidate_clock()
             raise self._deny(exc) from None

@@ -6,6 +6,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 import re
 from typing import Literal
 from uuid import uuid4
@@ -15,10 +16,11 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
 from adaptive_budget import AttemptDenied
 from adaptive_candidate_protection import SyntheticCandidateProtection
 from adaptive_candidate_settlement import SyntheticSafety
-from adaptive_paper import AdaptiveBuy, AdaptiveRejected, EntryApproval
+from adaptive_evidence_safety import EvidenceSafetyRejected
+from adaptive_paper import AdaptiveBuy, AdaptiveRejected, EntryApproval, EvidencePaperRuntime
 from adaptive_quote import CandidateQuoteRejected
 from adaptive_quote_transport import (
-    DiscoveryPool, fetch_gecko_discovery, fetch_gemini_entry, fetch_pinned_market,
+    DiscoveryPool, candidate_observation, fetch_gecko_discovery, fetch_gemini_entry, fetch_pinned_market,
     fetch_rugcheck_safety, fetch_token_v2_search,
 )
 from adaptive_runner import RunnerPolicy, material_evidence_change
@@ -58,26 +60,18 @@ class CandidateEvent:
 
 
 def denial_code(error):
-    code = str(error)
+    code = error.reason if isinstance(error, EvidenceSafetyRejected) else str(error)
     return code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code) else "EVIDENCE_OR_REQUEST_REJECTED"
 
 
-class SyntheticCandidateRunner:
+class _CandidateRunner:
     """One bounded discovery worker alongside the independent protection task."""
 
-    def __init__(self, runtime, *, policy: RunnerPolicy, shield_fixture):
-        profile = runtime.profile
-        if (
-            not runtime._candidate or runtime._recovered_candidate or runtime._evidence_safety is not None
-            or not callable(shield_fixture)
-            or (profile.starting_sol, profile.trade_sol, profile.max_exposure_sol, profile.min_cash_sol)
-            != (3.0, 0.1, 1.0, 0.5)
-        ):
-            raise ValueError("A fresh candidate smoke profile and explicit Shield fixture are required")
+    def __init__(self, runtime, policy):
         self.runtime = runtime
         self.policy = policy
-        self.shield_fixture = shield_fixture
-        self.protection = SyntheticCandidateProtection(runtime, hard_loss_fraction=policy.hard_loss_fraction)
+        hard_loss = None if runtime._recovered_candidate else policy.hard_loss_fraction
+        self.protection = SyntheticCandidateProtection(runtime, hard_loss_fraction=hard_loss)
         self.candidates: dict[str, EntryCandidate] = {}
         self.events = deque(maxlen=policy.history_size)
         self._entry_lock = asyncio.Lock()
@@ -89,9 +83,10 @@ class SyntheticCandidateRunner:
     async def run(self):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self.protection.run())
-            while self.runtime._candidate_budget.phase() == "ENTRY":
-                await self.entry_once()
-                await asyncio.sleep(min(self.policy.discovery_interval, self.policy.retry_interval))
+            if not self.runtime._recovered_candidate:
+                while self.runtime._candidate_budget.phase() == "ENTRY":
+                    await self.entry_once()
+                    await asyncio.sleep(min(self.policy.discovery_interval, self.policy.retry_interval))
 
     def _event(self, status, mint=None, *, reason=None):
         row = self.candidates.get(mint)
@@ -124,14 +119,14 @@ class SyntheticCandidateRunner:
             try:
                 self._admission()
                 await self._entry_cycle()
-            except (AdaptiveRejected, AttemptDenied, CandidateQuoteRejected) as exc:
+            except (AdaptiveRejected, AttemptDenied, CandidateQuoteRejected, EvidenceSafetyRejected) as exc:
                 self._event("ENTRY_BLOCKED", reason=denial_code(exc))
             except ValidationError:
                 self._event("ENTRY_EVIDENCE_INVALID")
 
     async def _entry_cycle(self):
         runtime = self.runtime
-        transport = runtime._transport, runtime._candidate_budget, runtime._clock
+        transport = runtime._candidate_transport, runtime._candidate_budget, runtime._clock
         now = runtime._monotonic()
         for mint, candidate in tuple(self.candidates.items()):
             if now >= candidate.expires_at:
@@ -154,15 +149,37 @@ class SyntheticCandidateRunner:
                 await self._assess(candidate, transport)
                 break
 
+    def _already_traded(self, candidate):
+        runtime = self.runtime
+        with runtime._db._lock:
+            if runtime._db._conn.execute(
+                "SELECT 1 FROM adaptive_fills WHERE side = 'BUY' AND mint = ?", [candidate.identity.mint]
+            ).fetchone():
+                candidate.decision = "ENTER"
+                return True
+        return False
+
+
+class SyntheticCandidateRunner(_CandidateRunner):
+    """One bounded discovery worker alongside the independent protection task."""
+
+    def __init__(self, runtime, *, policy: RunnerPolicy, shield_fixture):
+        profile = runtime.profile
+        if (
+            not runtime._candidate or runtime._recovered_candidate or runtime._evidence_safety is not None
+            or not callable(shield_fixture)
+            or (profile.starting_sol, profile.trade_sol, profile.max_exposure_sol, profile.min_cash_sol)
+            != (3.0, 0.1, 1.0, 0.5)
+        ):
+            raise ValueError("A fresh candidate smoke profile and explicit Shield fixture are required")
+        super().__init__(runtime, policy)
+        self.shield_fixture = shield_fixture
+
     async def _assess(self, candidate, transport):
         runtime = self.runtime
         mint, pool, dex = candidate.identity.mint, candidate.identity.pool, candidate.identity.dex
-        with runtime._db._lock:
-            if runtime._db._conn.execute(
-                "SELECT 1 FROM adaptive_fills WHERE side = 'BUY' AND mint = ?", [mint]
-            ).fetchone():
-                candidate.decision = "ENTER"
-                return
+        if self._already_traded(candidate):
+            return
         token = await fetch_token_v2_search(*transport, mint=mint)
         if token.decimals is None or token.is_sus is True:
             raise CandidateQuoteRejected("TOKEN_ENTRY_EVIDENCE_REJECTED")
@@ -170,16 +187,7 @@ class SyntheticCandidateRunner:
         market = await fetch_pinned_market(*transport, pool=pool, mint=mint, dex=dex)
         if market.liquidity_usd <= 0 or float(market.liquidity_usd) < self.policy.min_liquidity_usd:
             raise CandidateQuoteRejected("MARKET_LIQUIDITY_UNAVAILABLE")
-        evidence = {
-            "mint": mint, "pool": pool, "dex": dex, "decimals": token.decimals,
-            "metadata": {"symbol": token.symbol, "is_sus": token.is_sus},
-            "price_native": float(market.price_native),
-            "liquidity_usd": float(market.liquidity_usd),
-            "buy_count": market.buys_5m, "sell_count": market.sells_5m,
-            "return_5m_pct": market.return_5m_pct, "return_1h_pct": market.return_1h_pct,
-            "candle_history": None, "social_narrative": None,
-            "price_observed_at": market.observed_at.isoformat(), "observation_source": "synthetic_request",
-        }
+        evidence = candidate_observation(token, market, "synthetic_request")
         if candidate.decision in ("PASS", "INSUFFICIENT_EVIDENCE") and not material_evidence_change(
             candidate.evidence, evidence, self.policy.material_change_fraction,
         ):
@@ -236,3 +244,64 @@ class SyntheticCandidateRunner:
         finally:
             if approved:
                 runtime.forget_approval(mint)
+
+
+class EvidenceCandidateRunner(_CandidateRunner):
+    """Autonomous lifecycle over the explicit network-disabled contract fixture capability."""
+
+    def __init__(self, runtime: EvidencePaperRuntime, *, policy: RunnerPolicy):
+        if type(runtime) is not EvidencePaperRuntime or runtime._contract_fixture is None:
+            raise ValueError("An owned fixed-endpoint offline fixture runtime is required")
+        if runtime._liquidity_minimum != Decimal(str(policy.min_liquidity_usd)):
+            raise ValueError("Evidence runner and runtime liquidity minimum must match")
+        super().__init__(runtime, policy)
+
+    async def _assess(self, candidate, _transport):
+        runtime = self.runtime
+        mint, pool, dex = candidate.identity.mint, candidate.identity.pool, candidate.identity.dex
+        if self._already_traded(candidate):
+            return
+        ticket, version, context = await runtime._collect_for_assessment(mint=mint, pool=pool, dex=dex)
+        approved = False
+        try:
+            if candidate.decision in ("PASS", "INSUFFICIENT_EVIDENCE") and not material_evidence_change(
+                candidate.evidence, context, self.policy.material_change_fraction,
+            ):
+                return
+            candidate.version = version
+            candidate.evidence = context
+            action = await runtime._request_assessment(mint, ticket, version)
+            if action == "ENTER":
+                self._enter_attempted.add(mint)
+                candidate.decision = action
+                self._event(action, mint)
+            try:
+                if (
+                    self.candidates.get(mint) is not candidate or candidate.version != version
+                    or candidate.evidence is not context or runtime._monotonic() >= candidate.expires_at
+                ):
+                    raise AdaptiveRejected("STALE_ENTRY_DECISION")
+                if action != "ENTER":
+                    runtime._require_current_assessment(mint, ticket, version)
+                    candidate.decision = action
+                    self._event(action, mint)
+                    return
+                self._admission()
+                approval = runtime._approve_assessment(mint, ticket, version)
+                approved = True
+                self._event("APPROVED", mint)
+                await runtime.execute(AdaptiveBuy(
+                    order_id=approval.order_id, mint=mint, evidence_version=approval.evidence_version,
+                ))
+            except (AdaptiveRejected, AttemptDenied, CandidateQuoteRejected, EvidenceSafetyRejected) as exc:
+                if action != "ENTER":
+                    raise
+                self._event("BUY_BLOCKED", mint, reason=denial_code(exc))
+            except ValidationError:
+                self._event("BUY_BLOCKED", mint, reason="ENTRY_EVIDENCE_INVALID")
+            else:
+                self._event("BUY_SETTLED", mint)
+        finally:
+            runtime._discard_assessment(mint, ticket)
+            if approved:
+                runtime._forget_assessment_approval(mint, version)
