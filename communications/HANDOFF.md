@@ -1,6 +1,5 @@
 # CHIBI dev_3 — shared handoff
-- [CDX-004C-PACING](codex/responses/CDX-004C-PACING_free_tier.md), [REV-004C-PACING](chatgpt/reviews/REV-004C-PACING_free_tier.md): pacing accepted, 303 focused passes reported. Frozen config and hidden credentials ready; actual terminal/auth untested.
-- Operator confirms Pi stopped/no restart, free-tier capacity/no paid overage, $0 additional spend; authorizes exact one-session activation preparation and reviewed manual launch.
-- Current task: [CGPT-004C-ACTIVATE](chatgpt/directives/CGPT-004C-ACTIVATE_single_session.md), exact time-bound source grant, narrowly scoped offline checks and publication only. Opening chosen with 15-minute review lead; no auto extension.
-- Next response: codex/responses/CDX-004C-ACTIVATE_single_session.md. Independent review of exact activation SHA and window before operator manually launches. No Codex launch or actual prompts/provider calls.
-- No claim/session DB creation, existing DB/safety access, services/listeners, Pi changes, signing/broadcast, deployment/merge. Full regression/lint/dashboard orchestration open. check dev_3; ff-only.
+- Prior exact grant expired; operator rejects further timed smoke/approval cycles and explicitly authorizes local ongoing paper deployment, dashboard and monitoring. Existing agent architecture retained.
+- Current task: [CGPT-005](chatgpt/directives/CGPT-005_local_paper_deployment.md): implement, focused verify, publish, install and start local paper service/dashboard on Amaterasu in one task. No timed grant renewal or separate smoke prerequisite.
+- Existing free-tier authorization: $0 incremental spend, cumulative 205 attempts with durable usage/protection, no automatic renewal; preserve strategy/risk/financial/safety contracts. No live, Pi, Vercel, external listeners, secrets in repo/chat or paid upgrades.
+- Next response: codex/responses/CDX-005_local_paper_deployment.md, actual service/dashboard URL/status, start/stop/log commands and genuine blockers only. Operator visually validates dashboard. check dev_3; ff-only.
