@@ -24,14 +24,24 @@ let requests = 0;
 globalThis.fetch = async (input) => {
   assert(input === "/api/adaptive/telemetry", "fetch uses the same-origin route");
   const positions = scenarios[Math.min(requests++, scenarios.length - 1)];
+  const evidenceMode = requests === 2;
   const result: AdaptiveTelemetry = {
-    execution_mode: "paper", data_mode: "mock", cash_sol: 2,
+    execution_mode: "paper", data_mode: evidenceMode ? "offline_contract_fixture" : "mock", cash_sol: 2,
     nominal_exposure_sol: 0.1 * positions.length, open_count: positions.length, max_positions: 10,
     daily_pnl_sol: 0, daily_loss_limit_sol: 0.3, daily_loss_halted: false,
     valuation_coverage: "partial", portfolio_net_exit_value_sol: null, net_unrealized_sol: null,
     positions, closed_trades: [closed],
-    candidate_session: requests === 1 ? {
-      provenance: "synthetic_fixture", real_provider_status: "UNQUALIFIED", status: "RUNNING",
+    candidate_session: requests <= 2 ? {
+      provenance: evidenceMode ? "offline_real_contract_fixture" : "synthetic_fixture",
+      real_provider_status: evidenceMode ? "ACTIVATION_DISABLED" : "UNQUALIFIED", status: "RUNNING",
+      clock_status: evidenceMode ? "injected_fixture" : null,
+      safety: evidenceMode ? {
+        mint: "fixture-mint", status: "UNSAFE", reason: "TOKEN_V2_IS_SUS", persistent_veto: true,
+        freshness: "unavailable", estimated_slot_age_seconds: null,
+        account_observation_age_seconds: null, market_observation_age_seconds: null,
+        token_supplemental_status: "UNKNOWN", historical_supplemental_status: "UNKNOWN",
+        upstream_market_age_seconds: null, true_chain_state_age_seconds: null,
+      } : null,
       recovered_exit_only: false, configured_positions: 10, session_pnl_sol: -0.00027,
       entry_halt: "PROTECTION_DEGRADED", protection: "EXIT_PENDING", protection_degraded: true,
       pending_exit: "HARD_STOP", unresolved_exposure: false, actual_costs_sol: null,
@@ -102,6 +112,10 @@ async function run() {
   await new Promise((resolve) => setTimeout(resolve, 450));
   await until(() => firstSymbol() === "Token 9");
   assert(selected() === "Token 1", "selected lifecycle survives reorder");
+  const evidencePanel = document.querySelector('[aria-label="Offline contract session"]');
+  assert(evidencePanel?.textContent?.includes("Actual transport disabled"), "offline provenance is explicit");
+  assert(evidencePanel?.textContent?.includes("Persistent mint veto"), "persistent veto is visible");
+  assert(mount.textContent?.includes("OFFLINE CONTRACT FIXTURE"), "fixture gets a distinct mode label");
   await new Promise((resolve) => setTimeout(resolve, 450));
   await until(() => selected() === "Token 2");
   await new Promise((resolve) => setTimeout(resolve, 450));

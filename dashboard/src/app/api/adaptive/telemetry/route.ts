@@ -1,3 +1,5 @@
+import { hasAdaptiveProvenance } from "../../../../lib/adaptive-provenance.mjs";
+
 const UPSTREAM = "http://127.0.0.1:8002/api/adaptive/telemetry";
 const HEADERS = { "Cache-Control": "no-store" };
 
@@ -13,7 +15,10 @@ export async function GET() {
       signal: AbortSignal.timeout(2000),
     });
     if (upstream.ok) {
-      return Response.json(await upstream.json(), { headers: HEADERS });
+      const payload: unknown = await upstream.json();
+      if (hasAdaptiveProvenance(payload)) {
+        return Response.json(payload, { headers: HEADERS });
+      }
     }
   } catch {
     // Transport and decoding failures have the same public response.

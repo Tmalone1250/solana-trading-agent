@@ -11,6 +11,7 @@ import {
   displayStatus,
   selectLifecycle,
 } from "@/lib/adaptive-telemetry";
+import { hasAdaptiveProvenance } from "@/lib/adaptive-provenance.mjs";
 import { formatSol } from "@/lib/types";
 
 export function DashboardClient() {
@@ -29,8 +30,7 @@ export function DashboardClient() {
         });
         if (!response.ok) throw new Error("Telemetry unavailable");
         const payload: AdaptiveTelemetry = await response.json();
-        if (payload.execution_mode !== "paper" || payload.data_mode !== "mock" ||
-            !Array.isArray(payload.positions) || !Array.isArray(payload.closed_trades)) {
+        if (!hasAdaptiveProvenance(payload)) {
           throw new Error("Invalid adaptive telemetry");
         }
         if (controller.signal.aborted) return;
@@ -58,7 +58,9 @@ export function DashboardClient() {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-lg font-semibold text-slate-100">CHIBI Adaptive Paper</h1>
         <p role="status" className="font-mono text-xs text-slate-300">
-          PAPER · MOCK · {connection}
+          PAPER · {telemetry?.data_mode === "mock" ? "MOCK · " :
+            telemetry?.data_mode === "offline_contract_fixture" ? "OFFLINE CONTRACT FIXTURE · " :
+            telemetry?.data_mode === "actual_market_paper" ? "ACTUAL MARKET DATA · " : ""}{connection}
         </p>
       </header>
       {telemetry ? (
@@ -143,10 +145,17 @@ export function DashboardClient() {
 
 function CandidateSessionPanel({ session }: { session: CandidateSession }) {
   const quote = session.latest_settlement;
+  const safety = session.safety;
+  const synthetic = session.provenance === "synthetic_fixture";
+  const title = synthetic ? "Synthetic session" : session.provenance === "offline_real_contract_fixture"
+    ? "Offline contract session" : "Actual-market paper session";
+  const providerStatus = synthetic ? "Real providers unqualified" :
+    session.real_provider_status === "ACTIVATION_DISABLED" ? "Actual transport disabled" : "Authorized provider data";
+  const age = (seconds: number | null) => seconds === null ? "Unknown" : `${seconds.toFixed(1)}s`;
   return (
-    <section aria-label="Synthetic session" className="min-w-0 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-xs">
-      <h2 className="text-sm font-semibold">Synthetic session</h2>
-      <p className="mt-1 text-slate-300">Real providers unqualified · {displayStatus(session.status)} · {displayStatus(session.budget.phase)}</p>
+    <section aria-label={title} className="min-w-0 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-xs">
+      <h2 className="text-sm font-semibold">{title}</h2>
+      <p className="mt-1 text-slate-300">{providerStatus} · {displayStatus(session.status)} · {displayStatus(session.budget.phase)}</p>
       <p className="mt-2">Simulated PnL {formatSol(session.session_pnl_sol, true)} · {session.configured_positions} configured slots</p>
       <p className={session.protection_degraded ? "mt-1 text-amber-300" : "mt-1"}>
         Protection {displayStatus(session.protection)}
@@ -158,8 +167,19 @@ function CandidateSessionPanel({ session }: { session: CandidateSession }) {
         <div><dt className="text-slate-400">Entry cutoff</dt><dd>{new Date(session.budget.entry_ends_at).toISOString()}</dd></div>
         <div><dt className="text-slate-400">Shutdown cutoff</dt><dd>{new Date(session.budget.shutdown_ends_at).toISOString()}</dd></div>
       </dl>
+      {session.clock_status && <p className="mt-2">Clock · {displayStatus(session.clock_status)}</p>}
+      {safety && (
+        <details className="mt-3">
+          <summary>Last entry safety · {displayStatus(safety.status)} · {safety.freshness}</summary>
+          <p className="mt-2 break-all">{safety.mint} · {displayStatus(safety.reason)}</p>
+          {safety.persistent_veto && <p className="text-amber-300">Persistent mint veto</p>}
+          <p>Estimated slot age {age(safety.estimated_slot_age_seconds)} · Local account age {age(safety.account_observation_age_seconds)} · Local market age {age(safety.market_observation_age_seconds)}</p>
+          <p>Supplemental token intelligence {displayStatus(safety.token_supplemental_status)} · Historical intelligence {displayStatus(safety.historical_supplemental_status)}</p>
+          <p>True chain-state age, upstream market age, and sellability coverage unknown</p>
+        </details>
+      )}
       <details className="mt-3">
-        <summary>Mock request attempts</summary>
+        <summary>{synthetic ? "Mock request attempts" : "Provider request attempts"}</summary>
         <ul className="mt-2 grid gap-1 sm:grid-cols-2">
           {session.budget.usage.map(({ provider, lane, used, remaining }) => (
             <li key={`${provider}-${lane}`}>{provider} · {lane} · {used} used, {remaining} remaining</li>

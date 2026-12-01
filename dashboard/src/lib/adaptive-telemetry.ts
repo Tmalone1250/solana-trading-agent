@@ -1,5 +1,7 @@
 import type { ClosedTrade } from "./types";
 
+export type AdaptiveDataMode = "mock" | "offline_contract_fixture" | "actual_market_paper";
+
 type Freshness = "current" | "stale" | "unavailable";
 
 export interface AdaptivePosition {
@@ -30,8 +32,23 @@ export interface AdaptivePosition {
 }
 
 export interface CandidateSession {
-  provenance: "synthetic_fixture";
-  real_provider_status: "UNQUALIFIED";
+  provenance: "synthetic_fixture" | "offline_real_contract_fixture" | "actual_market_paper";
+  real_provider_status: "UNQUALIFIED" | "ACTIVATION_DISABLED" | "AUTHORIZED";
+  clock_status?: "unavailable" | "injected_fixture" | "linux_kernel_reported" | null;
+  safety?: {
+    mint: string;
+    status: "UNKNOWN" | "UNAVAILABLE" | "UNSAFE" | "VALID_BOUNDED";
+    reason: string;
+    persistent_veto: boolean;
+    freshness: Freshness;
+    estimated_slot_age_seconds: number | null;
+    account_observation_age_seconds: number | null;
+    market_observation_age_seconds: number | null;
+    token_supplemental_status: string;
+    historical_supplemental_status: string;
+    upstream_market_age_seconds: null;
+    true_chain_state_age_seconds: null;
+  } | null;
   status: "READY" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED";
   recovered_exit_only: boolean;
   configured_positions: number;
@@ -55,7 +72,7 @@ export interface CandidateSession {
   events: {
     status: string; observed_at: string; mint: string | null; pool: string | null;
     dex: string | null; version: number | null; evidence_at: string | null;
-    evidence_status: Freshness; evidence_source: "synthetic_request" | null; reason: string | null;
+    evidence_status: Freshness; evidence_source: "synthetic_request" | "offline_real_contract_fixture" | "actual_market_paper" | null; reason: string | null;
   }[];
   latest_settlement: {
     lifecycle_id: string; side: "BUY" | "SELL"; quoted_output: number; minimum_output: number;
@@ -66,7 +83,7 @@ export interface CandidateSession {
 
 export interface AdaptiveTelemetry {
   execution_mode: "paper";
-  data_mode: "mock";
+  data_mode: AdaptiveDataMode;
   cash_sol: number;
   nominal_exposure_sol: number;
   open_count: number;
