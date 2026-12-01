@@ -121,6 +121,17 @@ def explicit_choice(raw, key, allowed):
     return action, confidence if confidence is not None and confidence <= 1 else None
 
 
+def material_evidence_change(old, new, fraction):
+    for key in ("pool", "dex", "decimals", "metadata"):
+        if old.get(key) != new.get(key):
+            return True
+    for key in ("price_native", "liquidity_usd", "buy_count", "sell_count", "return_5m_pct", "return_1h_pct"):
+        a, b = old.get(key), new.get(key)
+        if a != b and (not a or b is None or abs(a - b) / abs(a) >= fraction):
+            return True
+    return False
+
+
 class AdaptiveRunner:
     """Own the runtime, bounded work queues and all tasks. No service entry point."""
 
@@ -449,14 +460,7 @@ class AdaptiveRunner:
         return row, "ELIGIBLE"
 
     def _meaningful(self, old, new):
-        for key in ("pool", "dex", "decimals", "metadata"):
-            if old.get(key) != new.get(key):
-                return True
-        for key in ("price_native", "liquidity_usd", "buy_count", "sell_count", "return_5m_pct", "return_1h_pct"):
-            a, b = old.get(key), new.get(key)
-            if a != b and (not a or b is None or abs(a - b) / abs(a) >= self.policy.material_change_fraction):
-                return True
-        return False
+        return material_evidence_change(old, new, self.policy.material_change_fraction)
 
     def _update_candidate(self, mint, evidence, status):
         c = self.candidates[mint]

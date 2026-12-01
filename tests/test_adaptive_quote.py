@@ -427,3 +427,17 @@ def test_budget_recovery_rejects_inconsistent_journal(mutation, error):
         db.execute(mutation)
         with pytest.raises(AttemptDenied, match=error):
             CandidateBudget(lambda: 0, wall_clock=lambda: NOW, connection=db, resume=True)
+
+
+def test_shield_redirect_metadata_discards_query_and_rejects_unsafe_locations():
+    from adaptive_quote_transport import shield_redirect_metadata
+
+    assert shield_redirect_metadata("https://provider.invalid/swap/v2/shield?api_key=hidden#hidden") == (
+        "https", "provider.invalid", "/swap/v2/shield",
+    )
+    for value in (
+        "//provider.invalid/swap/v2/shield", "http://provider.invalid/swap/v2/shield",
+        "https://user:password@provider.invalid/swap/v2/shield",
+        "https://provider.invalid/%2fsecret", "https://provider.invalid:8080/swap/v2/shield",
+    ):
+        assert shield_redirect_metadata(value) is None

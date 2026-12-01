@@ -1107,3 +1107,166 @@ async def test_recovered_session_rejects_entry_and_can_exit_during_shutdown(cand
         assert len(calls) == 2 and len(reopened.closed_trades()) == 1
     finally:
         reopened.close()
+
+
+@pytest.fixture
+def autonomous_fixture(candidate_fixture):
+    from adaptive_candidate_runner import SyntheticCandidateRunner, SyntheticShield
+    from adaptive_runner import RunnerPolicy
+
+    runtime, now, mono, _, _, _ = candidate_fixture
+    runtime._synthetic_safety = None
+    quotes = runtime._transport
+    market = {"price": "0.1", "market_mint": MINT, "decimals": 6, "risk": [],
+              "shield": (), "old_shield": False, "delay": 0, "answer": "ENTER",
+              "decision_status": 200, "sus": None, "wrong_key": False, "probability": 0.25}
+    seen = []
+
+    def shield(mint):
+        if market["shield"] is None:
+            return None
+        return SyntheticShield(
+            provenance="synthetic_fixture", mint=mint, severities=market["shield"],
+            observed_at=now[0] - timedelta(seconds=61 if market["old_shield"] else 0),
+        )
+
+    async def handler(request):
+        seen.append((request.url.host, request.url.path))
+        assert "authorization" not in request.headers and "x-api-key" not in request.headers
+        host = request.url.host
+        if host == "gecko.invalid":
+            assert request.method == "GET" and dict(request.url.params) == {"include": "base_token"}
+            return httpx.Response(200, json={"data": [{
+                "id": f"solana_{POOL}", "attributes": {"address": POOL}, "relationships": {
+                    "base_token": {"data": {"id": f"solana_{MINT}"}},
+                    "quote_token": {"data": {"id": f"solana_{SOL_MINT}"}},
+                    "dex": {"data": {"id": "raydium"}},
+                },
+            }], "included": [{"id": f"solana_{MINT}", "type": "token", "attributes": {"address": MINT}}]})
+        if request.url.path == "/tokens/v2/search":
+            assert request.method == "GET" and dict(request.url.params) == {"query": MINT}
+            audit = {} if market["sus"] is None else {"isSus": market["sus"]}
+            return httpx.Response(200, json=[{
+                "id": MINT, "decimals": market["decimals"], "symbol": "TEST", "audit": audit,
+            }])
+        if host == "dexscreener.invalid":
+            assert request.method == "GET" and request.url.path.endswith(POOL)
+            return httpx.Response(200, json={"pairs": [{
+                "chainId": "solana", "pairAddress": POOL, "dexId": "raydium",
+                "baseToken": {"address": market["market_mint"]}, "quoteToken": {"address": SOL_MINT},
+                "priceNative": market["price"], "liquidity": {"usd": 15000},
+                "txns": {"m5": {"buys": 12, "sells": 3}}, "priceChange": {"m5": 2.5},
+            }]})
+        if host == "rugcheck.invalid":
+            assert request.method == "GET" and request.url.path == f"/v1/tokens/{MINT}/report/summary"
+            return httpx.Response(200, json={"mint": MINT, "risks": market["risk"]})
+        if host == "gemini.invalid":
+            assert request.method == "POST" and request.url.path == "/v1beta/decisions"
+            body = json.loads(request.content)
+            assert set(body) == {"model", "input", "questions"} and body["model"] == "gemini-decision-1"
+            [key] = body["questions"]
+            choices = body["questions"][key]["criteria"]
+            evidence = json.loads(body["input"])
+            assert evidence["mint"] == MINT and evidence["pool"] == POOL
+            assert evidence["buy_count"] == 12 and evidence["return_5m_pct"] == 2.5
+            assert evidence["candle_history"] is None and evidence["social_narrative"] is None
+            advance(now, mono, market["delay"])
+            if market["decision_status"] != 200:
+                return httpx.Response(market["decision_status"], headers={"Retry-After": "60"})
+            answer_key = "other_entry" if market["wrong_key"] else key
+            return httpx.Response(200, json={"answers": {answer_key: {
+                "type": "choice", "choice": market["answer"], "confidence": 0.1,
+                "probabilities": {choice: market["probability"] for choice in choices},
+            }}})
+        return await quotes.handle_async_request(request)
+
+    runtime._transport = httpx.MockTransport(handler)
+    policy = RunnerPolicy(
+        capacity=4, residence_seconds=180, discovery_batch=4, source_batch=4, queue_size=4,
+        ai_workers=1, monitor_workers=1, preview_workers=1, history_size=20,
+        request_window=60., discovery_requests=5, monitor_requests=5, preview_requests=5,
+        entry_requests=5, exit_requests=5, model_requests=5, request_timeout=3., model_timeout=3.,
+        discovery_interval=60., monitor_interval=5., retry_interval=5., max_retry_interval=60.,
+        evidence_age=15., min_liquidity_usd=1000., material_change_fraction=0.1,
+        hard_loss_fraction=0.1, tightened_loss_fraction=0.05, liquidity_drop_fraction=0.5,
+        sell_pressure_fraction=0.8, min_flow_count=10, adverse_confirmations=2,
+    )
+    return SyntheticCandidateRunner(runtime, policy=policy, shield_fixture=shield), market, seen
+
+
+@pytest.mark.asyncio
+async def test_autonomous_candidate_discovery_through_protected_sell(autonomous_fixture, candidate_fixture):
+    runner, market, seen = autonomous_fixture
+    runtime, now, mono, _, _, _ = candidate_fixture
+    await runner.entry_once()
+    assert list(runner.events) == [(status, MINT) for status in ("DISCOVERED", "ENTER", "APPROVED", "BUY_SETTLED")]
+    [position] = runtime.portfolio()["chart_positions"]
+    assert position["entry_sol"] == 0.1 and position["pair_address"] == POOL
+    await runner.protection.tick()
+    assert runner.protection.status == "MONITORING"
+    market["price"] = "0.03"
+    advance(now, mono, 10)
+    await runner.protection.tick()
+    assert runner.protection.status == "EXIT_SETTLED"
+    assert runtime.portfolio()["sol_balance"] == pytest.approx(2.99973)
+    [closed] = runtime.closed_trades()
+    assert closed["pnl_sol"] == pytest.approx(-0.00027)
+    assert len(seen) == 9
+    assert runtime._db._conn.execute(
+        "SELECT provider, protection FROM adaptive_candidate_budget_events ORDER BY sequence"
+    ).fetchall() == [
+        ("gecko", False), ("jupiter", False), ("dexscreener", False), ("rugcheck", False),
+        ("gemini", False), ("jupiter", False), ("dexscreener", True), ("dexscreener", True), ("jupiter", True),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", [
+    {"market_mint": address(91)}, {"price": "NaN"}, {"decimals": True}, {"decimals": None},
+    {"shield": None}, {"old_shield": True}, {"shield": ("danger",)}, {"sus": True},
+    {"risk": [{"name": "unknown severity"}]}, {"risk": [{"level": "critical"}]},
+    {"answer": "ISSUE_ORDER"}, {"answer": "WATCH"}, {"answer": "PASS"},
+    {"answer": "INSUFFICIENT_EVIDENCE"}, {"delay": 16}, {"decision_status": 429},
+    {"wrong_key": True}, {"probability": 0.4}, {"probability": "0.25"},
+])
+async def test_autonomous_candidate_rejects_missing_unsafe_stale_or_non_enter(
+    autonomous_fixture, candidate_fixture, override,
+):
+    runner, market, seen = autonomous_fixture
+    runtime = candidate_fixture[0]
+    market.update(override)
+    await runner.entry_once()
+    assert runtime.portfolio()["chart_positions"] == []
+    assert not any(path == "/swap/v2/order" for _, path in seen)
+    if override.get("decision_status") == 429:
+        assert runtime._candidate_budget._halt_entries
+
+
+@pytest.mark.asyncio
+async def test_candidate_runner_owns_independent_protection_task(autonomous_fixture, candidate_fixture):
+    runner, market, _ = autonomous_fixture
+    runtime, now, mono, _, _, _ = candidate_fixture
+    original = runtime._transport
+    bought, exiting = asyncio.Event(), asyncio.Event()
+
+    async def observe_attempt(request):
+        response = await original.handle_async_request(request)
+        if request.url.path == "/swap/v2/order":
+            if request.url.params["inputMint"] == SOL_MINT:
+                bought.set()
+            else:
+                exiting.set()
+        return response
+
+    runtime._transport = httpx.MockTransport(observe_attempt)
+    job = asyncio.create_task(runner.run())
+    try:
+        await asyncio.wait_for(bought.wait(), 2)
+        market["price"] = "0.03"
+        advance(now, mono, 10)
+        await asyncio.wait_for(exiting.wait(), 7)
+        assert runner.protection.status == "EXIT_SETTLED"
+        assert len(runtime.closed_trades()) == 1
+    finally:
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)

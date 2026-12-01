@@ -201,6 +201,7 @@ class CandleEvidence:
 class _Approval:
     evidence: EntryApproval
     candle: CandleEvidence | None
+    synthetic_safety: SyntheticSafety | None = None
 
 
 class AdaptivePaperRuntime:
@@ -509,7 +510,10 @@ class AdaptivePaperRuntime:
         if not any(row["timestamp"] == candle.candle_open_epoch for row in rows):
             raise AdaptiveRejected("CANDLE_MISSING_FROM_EVIDENCE")
 
-    def approve(self, approval: EntryApproval, *, candle: CandleEvidence | None = None) -> None:
+    def approve(
+        self, approval: EntryApproval, *, candle: CandleEvidence | None = None,
+        synthetic_safety: SyntheticSafety | None = None,
+    ) -> None:
         """Register the authoritative version produced by an upstream deterministic caller."""
         approval = EntryApproval.model_validate(approval.model_dump())
         if (
@@ -520,7 +524,12 @@ class AdaptivePaperRuntime:
             raise AdaptiveRejected("INVALID_CANONICAL_POOL_OR_MINT")
         if approval.amount_atomic != round(self.profile.trade_sol * LAMPORTS_PER_SOL):
             raise AdaptiveRejected("INVALID_TRADE_SIZE")
-        snapshot = _Approval(approval, deepcopy(candle))
+        if synthetic_safety is not None:
+            if not self._candidate or type(synthetic_safety) is not SyntheticSafety:
+                raise AdaptiveRejected("SYNTHETIC_SAFETY_UNAVAILABLE")
+            synthetic_safety = SyntheticSafety.model_validate(synthetic_safety.model_dump())
+            synthetic_safety.assert_safe(approval.mint, self._clock())
+        snapshot = _Approval(approval, deepcopy(candle), synthetic_safety)
         self._validate_approval(snapshot, self._clock())
         with self._db._lock:
             if approval.evidence_version <= self._evidence_versions.get(approval.mint, 0):
@@ -791,7 +800,10 @@ class AdaptivePaperRuntime:
             safety_started = self._clock()
             candidate = safety = None
             if self._candidate:
-                safety = self._candidate_safety_for(order.mint, safety_started)
+                safety = snapshot.synthetic_safety
+                if safety is None:
+                    safety = self._candidate_safety_for(order.mint, safety_started)
+                safety.assert_safe(order.mint, safety_started)
                 identity = self._settlement_identity(order, request, approval=snapshot.evidence)
                 candidate = BoundCandidateQuote(
                     identity, await self._candidate_quote(order, protection=False),
