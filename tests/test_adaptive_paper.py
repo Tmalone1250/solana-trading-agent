@@ -9,6 +9,8 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from adaptive_candidate_settlement import SyntheticSafety
+from adaptive_quote import CandidateQuoteRejected
 from adaptive_paper import (
     AdaptiveBuy, AdaptivePaperRuntime, AdaptiveRejected, AdaptiveSell,
     CandleEvidence, EntryApproval, PositionObservation, load_adaptive_profile,
@@ -504,34 +506,297 @@ async def test_rechecks_reserved_cash_after_exit_fee_consumes_cash(setup):
     assert runtime.portfolio()["sol_balance"] == pytest.approx(0.600000001, abs=1e-10)
 
 
-@pytest.mark.asyncio
-async def test_candidate_profile_integration_disables_settlement(setup):
-    _, start = setup
-    runtime, provider = start(quote_policy="metis_candidate")
-    provider.quote_overrides = {
-        "swapMode": "ExactIn", "lastValidBlockHeight": 200, "slippageBps": 0,
-        "feeBps": 0, "platformFee": {"feeBps": 0}, "feeMint": SOL_MINT,
-        "routePlan": [{"bps": 10_000, "percent": 100, "swapInfo": {
-            "ammKey": address(77), "inputMint": SOL_MINT, "outputMint": MINT,
-            "inAmount": str(BUY_ATOMS), "outAmount": str(TOKENS),
-        }}],
-    }
-    # MockProvider supplies a height for strict receipts. The candidate seam requires
-    # quote-only evidence, so this injected provider removes that field for this check.
-    async def no_taker_response(request):
-        response = await provider(request)
-        quote = response.json()
-        del quote["lastValidBlockHeight"]
-        return httpx.Response(200, json=quote)
+@pytest.fixture
+def candidate_fixture(setup):
+    create, _ = setup
+    cfg, db = create(quote_policy="metis_candidate", max_positions=1)
+    now = [utc_now()]
+    mono = [100.0]
+    calls = []
+    overrides = {}
+    safety_overrides = {}
 
-    runtime._transport = httpx.MockTransport(no_taker_response)
-    evidence = approval()
+    def safety(mint):
+        return SyntheticSafety(
+            **({
+                "provenance": "synthetic_fixture", "mint": mint,
+                "shield_observed_at": now[0], "rugcheck_observed_at": now[0],
+                "shield_severities": (), "rugcheck_severities": (),
+            } | safety_overrides)
+        )
+
+    async def handler(request):
+        calls.append(request)
+        args = request.url.params
+        source, sink, amount = args["inputMint"], args["outputMint"], int(args["amount"])
+        assert request.url.host == "jupiter.invalid"
+        assert request.method == "GET" and set(args) == {"inputMint", "outputMint", "amount"}
+
+        def leg(amm, source, sink, qty, out, bps):
+            return {"bps": bps, "percent": bps / 100, "swapInfo": {
+                "ammKey": address(amm), "inputMint": source, "outputMint": sink,
+                "inAmount": str(qty), "outAmount": str(out),
+            }}
+
+        if source == SOL_MINT:
+            terminal = 1_001_001
+            route = [
+                leg(70, source, sink, 60_000_000, 600_601, 6000),
+                leg(71, source, address(79), 40_000_000, 300, 4000),
+                leg(72, address(79), sink, 300, 400_400, 10_000),
+            ]
+        else:
+            terminal = 100_100_100
+            route = [
+                leg(73, source, address(79), amount, 410, 10_000),
+                leg(74, address(79), address(80), 410, 420, 10_000),
+                leg(75, address(80), sink, 420, terminal, 10_000),
+            ]
+        out = terminal - terminal // 1000
+        return httpx.Response(200, json={
+            "inputMint": source, "outputMint": sink, "inAmount": str(amount), "outAmount": str(out),
+            "otherAmountThreshold": str(out), "slippageBps": 50, "priceImpact": 1.0,
+            "priceImpactPct": "0.01", "router": "metis", "swapMode": "ExactIn", "transaction": None,
+            "feeBps": 10, "platformFee": {"feeBps": 10}, "feeMint": SOL_MINT, "routePlan": route,
+        } | overrides)
+
+    runtime = AdaptivePaperRuntime(
+        cfg, db, handler=handler, clock=lambda: now[0], monotonic_clock=lambda: mono[0],
+        synthetic_safety=safety,
+    )
+    try:
+        yield runtime, now, mono, calls, overrides, safety_overrides
+    finally:
+        runtime.close()
+
+
+def candidate_evidence(runtime, order_id):
+    [raw] = runtime._db._conn.execute(
+        "SELECT quote FROM adaptive_fills WHERE order_id = ?", [str(order_id)]
+    ).fetchone()
+    return json.loads(raw)
+
+
+@pytest.mark.asyncio
+async def test_candidate_full_lifecycle_net_and_quote_provenance(candidate_fixture):
+    runtime, now, _, calls, overrides, safety_overrides = candidate_fixture
+    approved = approval(at=now[0])
+    runtime.approve(approved)
+    await runtime.execute(buy(approved))
+    [position] = runtime.portfolio()["chart_positions"]
+    assert position["token_amount"] == 997_500
+    entry = candidate_evidence(runtime, approved.order_id)
+    assert entry["version"] == approved.evidence_version
+    assert entry["observation_pool"] == POOL
+    assert all(leg["amm"] != POOL for leg in entry["route"])
+    assert entry["terminal_output"] == 1_001_001
+    assert entry["quoted_output"] == 1_000_000
+    assert entry["actual_fee_denomination"] is None
+    assert entry["safety"]["token_is_sus"] is None
+    assert entry["extra_cost_sensitivity_lamports"] == {"10": 100_000, "50": 500_000}
+    with pytest.raises(AdaptiveRejected, match="ORDER_ALREADY_SETTLED"):
+        await runtime.execute(buy(approved))
+    assert len(calls) == 1
+
+    safety_overrides["token_is_sus"] = True
+    overrides.update(priceImpact=-2, priceImpactPct="-0.02", slippageBps=51)
+    exit_order = sell(position)
+    await runtime.execute(exit_order)
+    evidence = candidate_evidence(runtime, exit_order.order_id)
+    assert evidence["lifecycle_id"] == str(approved.order_id)
+    assert evidence["decimals"] == position["decimals"]
+    assert evidence["input_atomic"] == 997_500
+    assert evidence["safety"] is None
+    assert evidence["simulated_output"] == 99_750_000
+    assert evidence["extra_cost_sensitivity_lamports"] == {"10": 99_750, "50": 498_750}
+    state = runtime.portfolio()
+    assert state["chart_positions"] == []
+    assert state["sol_balance"] == pytest.approx(2.99973, abs=1e-10)
+    assert state["daily_pnl_sol"] == pytest.approx(-0.00027, abs=1e-10)
+    [closed] = runtime.closed_trades()
+    assert closed["pnl_sol"] == pytest.approx(-0.00027, abs=1e-10)
+    assert closed["total_fees_sol"] == pytest.approx(0.00002)
+    assert closed["fee_accounting_status"] == "PAPER_ASSUMED"
+    with pytest.raises(AdaptiveRejected, match="ORDER_ALREADY_SETTLED"):
+        await runtime.execute(exit_order)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tag", ["stale", "unsafe", "missing", "wrong_mint", "unsupported_severity"])
+async def test_candidate_safety_blocks_and_releases_reservation(candidate_fixture, tag):
+    runtime, now, _, calls, _, safety = candidate_fixture
+    evidence = approval(at=now[0])
     runtime.approve(evidence)
-    order = runtime._validate_approval(runtime._approvals[MINT], runtime._clock())
-    receipt = await runtime.inspect_candidate_quote(order)
-    assert receipt.quoted_output == TOKENS
-    assert all(leg.amm != order.pair_address for leg in receipt.legs)
-    with pytest.raises(AdaptiveRejected, match="CANDIDATE_SETTLEMENT_DISABLED"):
+    expected = {
+        "stale": "STALE_SYNTHETIC_SAFETY", "unsafe": "SYNTHETIC_SAFETY_UNSAFE",
+        "missing": "SYNTHETIC_SAFETY_UNAVAILABLE", "wrong_mint": "SYNTHETIC_SAFETY_MINT_MISMATCH",
+        "unsupported_severity": "SYNTHETIC_SAFETY_MALFORMED",
+    }[tag]
+    if tag == "stale":
+        safety["shield_observed_at"] = now[0] - timedelta(seconds=61)
+    elif tag == "unsafe":
+        safety["rugcheck_severities"] = ("danger",)
+    elif tag == "missing":
+        runtime._synthetic_safety = None
+    elif tag == "unsupported_severity":
+        runtime._synthetic_safety = lambda mint: SyntheticSafety.model_construct(
+            provenance="synthetic_fixture", mint=mint,
+            shield_observed_at=now[0], rugcheck_observed_at=now[0],
+            shield_severities=("unsupported",), rugcheck_severities=(),
+        )
+    else:
+        safety["mint"] = address(62)
+    with pytest.raises((AdaptiveRejected, CandidateQuoteRejected), match=expected):
         await runtime.execute(buy(evidence))
-    assert len(provider.calls) == 1
+    assert calls == []
+    assert not state_ledger.get_inflight_buy_reservations(runtime._db.db_path)
     assert runtime.portfolio()["sol_balance"] == 3.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "error"), [
+    ({"slippageBps": 51}, "CANDIDATE_ENTRY_IMPACT_OR_SLIPPAGE"),
+    ({"priceImpact": 1.01, "priceImpactPct": "0.0101"}, "CANDIDATE_ENTRY_IMPACT_OR_SLIPPAGE"),
+    ({"otherAmountThreshold": "980000"}, "CANDIDATE_WORST_CASE_DRIFT"),
+    ({"transaction": ""}, "TRANSACTION_OR_ERROR_IN_QUOTE"),
+    ({"lastValidBlockHeight": 123}, "CANDIDATE_BLOCK_EXPIRY_UNVERIFIABLE"),
+])
+async def test_candidate_quote_rejection_is_atomic(candidate_fixture, overrides, error):
+    runtime, now, _, _, quote, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    quote.update(overrides)
+    with pytest.raises((AdaptiveRejected, CandidateQuoteRejected), match=error):
+        await runtime.execute(buy(evidence))
+    assert runtime._db._conn.execute("SELECT COUNT(*) FROM adaptive_fills").fetchone() == (0,)
+    assert not state_ledger.get_inflight_buy_reservations(runtime._db.db_path)
+    assert runtime.portfolio()["sol_balance"] == 3.0
+
+
+@pytest.mark.asyncio
+async def test_candidate_rechecks_monotonic_age_under_settlement_lock(candidate_fixture, monkeypatch):
+    runtime, now, mono, _, _, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    original = runtime._settle
+
+    def delayed(*args, **kwargs):
+        mono[0] += 5.01
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_settle", delayed)
+    with pytest.raises(CandidateQuoteRejected, match="STALE_CANDIDATE_QUOTE"):
+        await runtime.execute(buy(evidence))
+    assert runtime.portfolio()["sol_balance"] == 3.0
+    assert not state_ledger.get_inflight_buy_reservations(runtime._db.db_path)
+
+
+@pytest.mark.asyncio
+async def test_candidate_rollback_after_trade_insert(candidate_fixture, monkeypatch):
+    runtime, now, _, _, _, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    original = state_ledger._insert_reconciled_trade_locked
+
+    def fail_after_insert(conn, row):
+        original(conn, row)
+        raise RuntimeError("injected candidate ledger failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state_ledger, "_insert_reconciled_trade_locked", fail_after_insert)
+        with pytest.raises(RuntimeError, match="candidate ledger failure"):
+            await runtime.execute(buy(evidence))
+    assert runtime._db.get_recent_trades() == []
+    assert runtime._db._conn.execute("SELECT COUNT(*) FROM adaptive_fills").fetchone() == (0,)
+    assert runtime.portfolio()["sol_balance"] == 3.0
+    assert not state_ledger.get_inflight_buy_reservations(runtime._db.db_path)
+    await runtime.execute(buy(evidence))
+    assert runtime.portfolio()["sol_balance"] == pytest.approx(2.89999)
+
+
+@pytest.mark.asyncio
+async def test_candidate_sell_cas_blocks_stale_version_and_concurrent_exit(candidate_fixture):
+    runtime, now, _, _, _, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    [position] = runtime.portfolio()["chart_positions"]
+    started, release = asyncio.Event(), asyncio.Event()
+    original = runtime._transport
+
+    async def delayed(request):
+        started.set()
+        await release.wait()
+        return await original.handle_async_request(request)
+
+    runtime._transport = httpx.MockTransport(delayed)
+    first = asyncio.create_task(runtime.execute(sell(position)))
+    await asyncio.wait_for(started.wait(), 1)
+    try:
+        with pytest.raises(AdaptiveRejected, match="EXIT_ALREADY_IN_FLIGHT"):
+            await runtime.execute(sell(position))
+        assert not runtime.observe(
+            evidence.order_id, 1, PositionObservation(observed_at=now[0], mark_sol=0.1, liquidity_usd=15_000.0),
+        )
+        # Inject a competing version directly to exercise the defensive locked CAS.
+        with runtime._db._lock:
+            runtime._db.update_lane_positions_only(
+                lane="chart", positions=[position | {"position_version": 2}],
+            )
+    finally:
+        release.set()
+    with pytest.raises(AdaptiveRejected, match="POSITION_CHANGED_BEFORE_SETTLEMENT"):
+        await first
+    [updated] = runtime.portfolio()["chart_positions"]
+    assert updated["position_version"] == 2
+    with pytest.raises(AdaptiveRejected, match="POSITION_IDENTITY_VERSION_OR_QUANTITY_CHANGED"):
+        await runtime.execute(sell(position))
+    await runtime.execute(sell(updated))
+    assert len(runtime.closed_trades()) == 1
+
+
+@pytest.mark.asyncio
+async def test_candidate_session_loss_stops_new_entries(candidate_fixture):
+    runtime, now, _, calls, overrides, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    [position] = runtime.portfolio()["chart_positions"]
+    overrides["otherAmountThreshold"] = "60000000"
+    await runtime.execute(sell(position))
+    second = approval(address(99), at=now[0])
+    runtime.approve(second)
+    with pytest.raises(AdaptiveRejected, match="CANDIDATE_SESSION_LOSS_HIT"):
+        await runtime.execute(buy(second))
+    assert len(calls) == 2
+    assert runtime.portfolio()["daily_pnl_sol"] == pytest.approx(-0.04002)
+
+
+@pytest.mark.asyncio
+async def test_candidate_approval_mark_age_is_capped_at_15_seconds(candidate_fixture):
+    runtime, now, _, calls, _, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    now[0] += timedelta(seconds=16)
+    with pytest.raises(AdaptiveRejected, match="CANDIDATE_APPROVAL_OR_MARK_STALE"):
+        await runtime.execute(buy(evidence))
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_candidate_rechecks_provider_utc_expiry_under_lock(candidate_fixture, monkeypatch):
+    runtime, now, _, _, overrides, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    overrides["expireAt"] = (now[0] + timedelta(seconds=1)).isoformat()
+    original = runtime._settle
+
+    def delayed(*args, **kwargs):
+        now[0] += timedelta(seconds=1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_settle", delayed)
+    with pytest.raises(CandidateQuoteRejected, match="EXPIRED_CANDIDATE_QUOTE"):
+        await runtime.execute(buy(evidence))
+    assert runtime._db.get_recent_trades() == []
+    assert not state_ledger.get_inflight_buy_reservations(runtime._db.db_path)

@@ -19,10 +19,13 @@ from uuid import UUID
 import httpx
 from pydantic import (
     AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat,
-    PositiveInt, StringConstraints, model_validator,
+    PositiveInt, StringConstraints, ValidationError, model_validator,
 )
 
 from adaptive_budget import CandidateBudget
+from adaptive_candidate_settlement import (
+    NETWORK_FEE_SOL, BoundCandidateQuote, SettlementIdentity, SyntheticSafety, check_entry_quote,
+)
 from adaptive_quote_transport import fetch_candidate_quote
 from adaptive_quote import CandidateQuote, validate_metis_candidate
 from config import LAMPORTS_PER_SOL, SOL_MINT, AgentConfig
@@ -202,7 +205,11 @@ class _Approval:
 class AdaptivePaperRuntime:
     """Single-owner offline seam. All transport calls go through the injected mock handler."""
 
-    def __init__(self, config_path: Path, db_path: Path, *, handler, resume: bool = False, clock=None, monotonic_clock=monotonic):
+    def __init__(
+        self, config_path: Path, db_path: Path, *, handler, resume: bool = False,
+        clock=None, monotonic_clock=monotonic, synthetic_safety=None,
+    ):
+        self._synthetic_safety = synthetic_safety
         self._clock = clock or (lambda: utc_now())
         self._monotonic = monotonic_clock
         self.profile = load_adaptive_profile(config_path, db_path, resume=resume)
@@ -224,6 +231,47 @@ class AdaptivePaperRuntime:
         except BaseException:
             os.close(self._directory_fd)
             raise
+
+    @property
+    def _candidate(self):
+        return self.profile.quote_policy == "metis_candidate"
+
+    @property
+    def _network_fee(self):
+        return NETWORK_FEE_SOL if self._candidate else self.profile.tx_fee_sol
+
+    def _candidate_safety_for(self, mint, now):
+        if not callable(self._synthetic_safety):
+            raise AdaptiveRejected("SYNTHETIC_SAFETY_UNAVAILABLE")
+        try:
+            evidence = self._synthetic_safety(mint)
+            if type(evidence) is not SyntheticSafety:
+                raise AdaptiveRejected("SYNTHETIC_SAFETY_UNAVAILABLE")
+            clean = SyntheticSafety.model_validate(evidence.model_dump())
+        except ValidationError:
+            raise AdaptiveRejected("SYNTHETIC_SAFETY_MALFORMED") from None
+        clean.assert_safe(mint, now)
+        return clean
+
+    def _candidate_loss_check(self):
+        # Each candidate settlement records only its incremental PnL contribution.
+        total = self._db._conn.execute(
+            "SELECT sum(CAST(json_extract(quote, '$.session_pnl_delta_sol') AS DECIMAL(20,9))) "
+            "FROM adaptive_fills"
+        ).fetchone()[0]
+        if total is not None and total <= Decimal("-0.03"):
+            raise AdaptiveRejected("CANDIDATE_SESSION_LOSS_HIT")
+
+    @staticmethod
+    def _settlement_identity(order, request, *, approval=None, decimals=None):
+        buying = type(request) is AdaptiveBuy
+        return SettlementIdentity(
+            request.order_id, request.order_id if buying else request.lifecycle_id,
+            request.evidence_version if buying else request.position_version, order.side,
+            SOL_MINT if buying else order.mint, order.mint if buying else SOL_MINT,
+            order.amount_atomic, approval.decimals if buying else decimals, order.pair_address, order.dex_id,
+            (approval.approved_at, approval.price_observed_at, approval.price_native) if buying else None,
+        )
 
     def _own_directory(self, db_path: Path, resume: bool) -> int:
         if not resume:
@@ -332,6 +380,10 @@ class AdaptivePaperRuntime:
 
     def _validate_approval(self, snapshot: _Approval, now: datetime) -> PendingOrder:
         a = snapshot.evidence
+        if self._candidate and now.utcoffset() is None:
+            raise AdaptiveRejected("INVALID_CANDIDATE_CLOCK")
+        if self._candidate and (now - a.price_observed_at).total_seconds() > 15:
+            raise AdaptiveRejected("CANDIDATE_APPROVAL_OR_MARK_STALE")
         if not a.price_observed_at <= a.approved_at <= now:
             raise AdaptiveRejected("APPROVAL_TIME_ORDER_INVALID")
         if snapshot.candle is not None:
@@ -394,6 +446,8 @@ class AdaptivePaperRuntime:
         is_buy = order.side == "BUY"
         input_mint, output_mint = (SOL_MINT, order.mint) if is_buy else (order.mint, SOL_MINT)
         started_at, observed_at = self._monotonic(), self._clock()
+        if not math.isfinite(started_at) or observed_at.utcoffset() is None:
+            raise AdaptiveRejected("INVALID_CANDIDATE_CLOCK")
         response = await fetch_candidate_quote(
             self._transport, self._candidate_budget, self._clock,
             input_mint=input_mint, output_mint=output_mint, amount=order.amount_atomic,
@@ -405,7 +459,10 @@ class AdaptivePaperRuntime:
         # The candidate transport has no qualified block-height source.
         if receipt.last_valid_block_height is not None:
             raise AdaptiveRejected("CANDIDATE_BLOCK_EXPIRY_UNVERIFIABLE")
-        receipt.assert_current(self._clock(), self._monotonic())
+        now = self._clock()
+        if now.utcoffset() is None or now < observed_at:
+            raise AdaptiveRejected("INVALID_CANDIDATE_CLOCK")
+        receipt.assert_current(now, self._monotonic())
         return receipt
 
     async def _quote(self, order: PendingOrder, client: httpx.AsyncClient) -> tuple[dict, int, datetime]:
@@ -456,9 +513,6 @@ class AdaptivePaperRuntime:
             raise AdaptiveRejected("STALE_QUOTE_AT_SETTLEMENT")
 
     async def execute(self, request: AdaptiveBuy | AdaptiveSell) -> None:
-        # Candidate settlement and provider safety qualification are separate gates.
-        if self.profile.quote_policy != "strict":
-            raise AdaptiveRejected("CANDIDATE_SETTLEMENT_DISABLED")
         # Type and validation block legacy, partial, reentry and malformed constructed orders.
         async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
             if type(request) is AdaptiveBuy:
@@ -470,7 +524,7 @@ class AdaptivePaperRuntime:
 
     async def _buy(self, request: AdaptiveBuy, client: httpx.AsyncClient) -> None:
         db = self._db
-        fee = self.profile.tx_fee_sol
+        fee = self._network_fee
         with db._lock:
             self._assert_unfilled(request.order_id)
             snapshot = self._approvals.get(request.mint)
@@ -484,6 +538,8 @@ class AdaptivePaperRuntime:
                 "SELECT 1 FROM adaptive_fills WHERE side = 'BUY' AND mint = ?", [request.mint]
             ).fetchone():
                 raise AdaptiveRejected("REENTRY_DISABLED")
+            if self._candidate:
+                self._candidate_loss_check()
             spent = order.amount_atomic / LAMPORTS_PER_SOL
             reservation, rejection = db.reserve_buy_slot(
                 lane="chart", mint=request.mint, required_sol=spent, tx_fee_sol=fee,
@@ -496,18 +552,30 @@ class AdaptivePaperRuntime:
                 raise AdaptiveRejected(rejection)
         try:
             safety_started = self._clock()
-            await _validate_e4e_pre_execution_safety(
-                order, config=self._config, db=db, client=client, adaptive=True, now_dt=self._clock(),
-            )
-            quote, out, requested_at = await self._quote(order, client)
+            candidate = safety = None
+            if self._candidate:
+                safety = self._candidate_safety_for(order.mint, safety_started)
+                identity = self._settlement_identity(order, request, approval=snapshot.evidence)
+                candidate = BoundCandidateQuote(identity, await self.inspect_candidate_quote(order))
+                out, quote, requested_at = candidate.quote.simulated_output, None, candidate.quote.observed_at
+            else:
+                await _validate_e4e_pre_execution_safety(
+                    order, config=self._config, db=db, client=client, adaptive=True, now_dt=self._clock(),
+                )
+                quote, out, requested_at = await self._quote(order, client)
             with db._lock:
                 self._assert_unfilled(request.order_id)
                 if self._approvals.get(request.mint) is not snapshot:
                     raise AdaptiveRejected("APPROVAL_SUPERSEDED")
                 now = self._clock()
-                self._validate_approval(snapshot, now)
-                self._assert_quote_age(requested_at)
-                if (now - safety_started).total_seconds() > self.profile.safety_age_seconds:
+                current_order = self._validate_approval(snapshot, now)
+                if candidate is not None:
+                    identity = self._settlement_identity(current_order, request, approval=snapshot.evidence)
+                    self._candidate_loss_check()
+                    check_entry_quote(candidate, snapshot.evidence.price_native)
+                else:
+                    self._assert_quote_age(requested_at)
+                if candidate is None and (now - safety_started).total_seconds() > self.profile.safety_age_seconds:
                     raise AdaptiveRejected("STALE_EXECUTION_SAFETY")
                 state = db.get_state()
                 if state["daily_pnl_sol"] <= -state["daily_start_sol"] * self.profile.daily_loss_fraction:
@@ -528,7 +596,10 @@ class AdaptivePaperRuntime:
                     fee_accounting_status="PAPER_ASSUMED",
                 ).model_dump()
                 position.update(lifecycle_id=str(request.order_id), position_version=1)
-                self._settle(request.order_id, order, opened, quote, requested_at, out, spent, -spent - fee, -fee, position)
+                self._settle(
+                    request.order_id, order, opened, quote, requested_at, out, spent, -spent - fee, -fee, position,
+                    candidate=candidate, identity=identity if candidate else None, safety=safety,
+                )
         finally:
             db.release_buy_reservation(reservation)
 
@@ -540,7 +611,7 @@ class AdaptivePaperRuntime:
     async def estimate_exit(self, request: AdaptiveSell) -> dict | None:
         """Validate a full-size quote for observation, without claiming or settling an exit."""
         if self.profile.quote_policy != "strict":
-            raise AdaptiveRejected("CANDIDATE_SETTLEMENT_DISABLED")
+            raise AdaptiveRejected("CANDIDATE_PREVIEW_DISABLED")
         with self._db._lock:
             position = self._position(str(request.lifecycle_id))
             if not position or position["position_version"] != request.position_version:
@@ -585,19 +656,33 @@ class AdaptivePaperRuntime:
         status = "RETRYABLE_FAILURE"
         try:
             order = self._exit_order(request, position)
-            quote, out, requested_at = await self._quote(order, client)
+            candidate = None
+            if self._candidate:
+                identity_bound = self._settlement_identity(order, request, decimals=position["decimals"])
+                candidate = BoundCandidateQuote(identity_bound, await self.inspect_candidate_quote(order))
+                out, quote, requested_at = candidate.quote.simulated_output, None, candidate.quote.observed_at
+            else:
+                quote, out, requested_at = await self._quote(order, client)
             with db._lock:
                 self._check_exit_evidence(request)
-                self._assert_quote_age(requested_at)
+                if candidate is None:
+                    self._assert_quote_age(requested_at)
                 self._assert_unfilled(request.order_id)
-                if self._position(identity) != position:
+                current = self._position(identity)
+                if current != position:
                     raise AdaptiveRejected("POSITION_CHANGED_BEFORE_SETTLEMENT")
                 received = out / LAMPORTS_PER_SOL
-                cash_delta = received - self.profile.tx_fee_sol
+                cash_delta = received - self._network_fee
                 if db.get_state()["sol_balance"] + cash_delta < 0:
                     raise AdaptiveRejected("INSUFFICIENT_CASH_FOR_EXIT_FEE")
                 pnl = round(cash_delta - position["remaining_cost_basis_sol"], 9)
-                self._settle(request.order_id, order, position["opened_at"], quote, requested_at, out, received, cash_delta, pnl)
+                settlement_identity = self._settlement_identity(
+                    self._exit_order(request, current), request, decimals=current["decimals"],
+                ) if candidate else None
+                self._settle(
+                    request.order_id, order, position["opened_at"], quote, requested_at, out, received, cash_delta, pnl,
+                    candidate=candidate, identity=settlement_identity,
+                )
                 status = "SETTLED"
         finally:
             with db._lock:
@@ -609,28 +694,43 @@ class AdaptivePaperRuntime:
                     )
 
     def _settle(
-        self, order_id: UUID, order: PendingOrder, opened: str, quote: dict, requested_at: datetime, out: int,
+        self, order_id: UUID, order: PendingOrder, opened: str, quote: dict | None, requested_at: datetime, out: int,
         sol_value: float, cash_delta: float, pnl_delta: float, position: dict | None = None,
+        *, candidate=None, identity=None, safety=None,
     ) -> None:
-        self._db.apply_trade_settlement(
-            lane="chart", side=order.side, mint=order.mint, opened_at=opened,
-            sol_delta=cash_delta, pnl_delta=pnl_delta, new_pos_dict=position,
-            adaptive_order_id=str(order_id),
-            adaptive_quote_evidence=json.dumps({
+        if candidate is not None:
+            quote_evidence = candidate.evidence(safety, pnl_delta)
+            impact = str(candidate.quote.impact_pct)
+        else:
+            quote_evidence = {
                 "source": "JUPITER_ORDER", "requested_at": requested_at.isoformat(),
                 "input_mint": quote["inputMint"], "output_mint": quote["outputMint"],
                 "in_amount": order.amount_atomic, "out_amount": out,
                 "min_out_amount": int(quote["otherAmountThreshold"]),
                 "router": quote["router"], "pool": order.pair_address,
                 "last_valid_block_height": int(quote["lastValidBlockHeight"]),
-            }),
+            }
+            impact = extract_raw_price_impact(quote)
+        serialized = json.dumps(quote_evidence)
+        if candidate is not None:
+            now = self._clock()
+            candidate.check(identity, now, self._monotonic())
+            if safety is not None:
+                safety.assert_safe(order.mint, now)
+                if (now - identity.approval[1]).total_seconds() > 15:
+                    raise AdaptiveRejected("CANDIDATE_APPROVAL_OR_MARK_STALE")
+        self._db.apply_trade_settlement(
+            lane="chart", side=order.side, mint=order.mint, opened_at=opened,
+            sol_delta=cash_delta, pnl_delta=pnl_delta, new_pos_dict=position,
+            adaptive_order_id=str(order_id),
+            adaptive_quote_evidence=serialized,
             reconciled_trade_row={
                 "mode": "paper", "side": order.side, "mint": order.mint, "symbol": order.symbol,
                 "in_amount": order.amount_atomic, "out_amount": out, "sol_value": sol_value,
                 "reason": order.reason, "strategy": order.strategy, "opened_at": opened,
                 "pnl_sol": pnl_delta if order.side == "SELL" else None,
                 "pair_address": order.pair_address, "dex_id": order.dex_id,
-                "tx_fee_sol": self.profile.tx_fee_sol, "fee_status": "PAPER_ASSUMED",
-                "jupiter_price_impact_raw": extract_raw_price_impact(quote),
+                "tx_fee_sol": self._network_fee, "fee_status": "PAPER_ASSUMED",
+                "jupiter_price_impact_raw": impact,
             },
         )

@@ -138,7 +138,7 @@ class AdaptiveRunner:
         self.emergencies = set()
         profile = load_adaptive_profile(config_path, db_path, resume=resume)
         if profile.quote_policy != "strict":
-            raise ValueError("The Metis candidate is available only for offline receipt inspection")
+            raise ValueError("The Metis candidate requires a manual offline fixture runtime")
         if policy.monitor_workers < profile.max_positions:
             raise ValueError("Protection requires one monitoring slot per allowed open position")
         if not callable(provider) or not callable(model):
