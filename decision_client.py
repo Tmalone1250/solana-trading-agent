@@ -74,10 +74,11 @@ class GeminiDecisionClient:
         questions: dict[str, dict[str, Any]],
     ) -> dict[str, dict[str, Any]]:
         """Execute a single batched gemini-decision-1 (v1beta) call."""
-        client = self._get_client()
-        result = await client.aio.decisions.create(
-            model=self.model,
-            input=input_text,
-            questions=questions,
-        )
+        result = await self.request(self._get_client().aio.decisions.create, input_text, questions, model=self.model)
         return normalize_decision_answers(result)
+
+
+    @staticmethod
+    async def request(create, input_text, questions, *, model="gemini-decision-1"):
+        """Shared wire contract. Adaptive callers inspect raw answers before normalization."""
+        return await create(model=model, input=input_text, questions=questions)

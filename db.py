@@ -415,7 +415,7 @@ class AgentDatabase:
                     ],
                 )
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, *, persist_daily_rollover: bool = True) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute(
                 """
@@ -451,14 +451,15 @@ class AgentDatabase:
                 daily_start = sol_bal
                 daily_pnl = 0.0
                 reset_date = today
-                self._conn.execute(
-                    """
-                    UPDATE agent_state
-                    SET daily_start_sol = ?, daily_pnl_sol = 0.0, daily_reset_date = ?, updated_at = ?
-                    WHERE id = 1
-                    """,
-                    [daily_start, reset_date, utc_now_iso()],
-                )
+                if persist_daily_rollover:
+                    self._conn.execute(
+                        """
+                        UPDATE agent_state
+                        SET daily_start_sol = ?, daily_pnl_sol = 0.0, daily_reset_date = ?, updated_at = ?
+                        WHERE id = 1
+                        """,
+                        [daily_start, reset_date, utc_now_iso()],
+                    )
 
             active_pos = json.loads(pos_json) if pos_json else None
             whale_pos = json.loads(whale_pos_json) if whale_pos_json else None

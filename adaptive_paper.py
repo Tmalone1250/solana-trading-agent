@@ -171,6 +171,7 @@ class AdaptiveSell(_AdaptiveInput):
     position_version: PositiveInt
     amount_atomic: AtomicAmount
     reason: Literal["PROTECTION", "DISCRETIONARY_EXIT"]
+    evidence_expires_at: AwareDatetime | None = None
 
 
 class PositionObservation(_AdaptiveInput):
@@ -196,7 +197,8 @@ class _Approval:
 class AdaptivePaperRuntime:
     """Single-owner offline seam. All transport calls go through the injected mock handler."""
 
-    def __init__(self, config_path: Path, db_path: Path, *, handler, resume: bool = False):
+    def __init__(self, config_path: Path, db_path: Path, *, handler, resume: bool = False, clock=None):
+        self._clock = clock or (lambda: utc_now())
         self.profile = load_adaptive_profile(config_path, db_path, resume=resume)
         if not callable(handler):
             raise TypeError("An offline HTTP handler is required")
@@ -259,7 +261,7 @@ class AdaptivePaperRuntime:
             self._directory_fd = None
 
     def portfolio(self) -> dict:
-        return self._db.get_state()
+        return self._db.get_state(persist_daily_rollover=False)
 
     def closed_trades(self) -> list[dict]:
         return self._db.get_recent_closed_trades()
@@ -297,7 +299,7 @@ class AdaptivePaperRuntime:
         if approval.amount_atomic != round(self.profile.trade_sol * LAMPORTS_PER_SOL):
             raise AdaptiveRejected("INVALID_TRADE_SIZE")
         snapshot = _Approval(approval, deepcopy(candle))
-        self._validate_approval(snapshot, utc_now())
+        self._validate_approval(snapshot, self._clock())
         with self._db._lock:
             if approval.evidence_version <= self._evidence_versions.get(approval.mint, 0):
                 raise AdaptiveRejected("EVIDENCE_VERSION_NOT_ADVANCED")
@@ -332,6 +334,12 @@ class AdaptivePaperRuntime:
         _validate_e4a_approval_provenance(order, self._config, now_dt=now, adaptive=True)
         return order
 
+    def forget_approval(self, mint: str) -> None:
+        """Release scheduler bookkeeping after its only candidate and worker are retired."""
+        with self._db._lock:
+            self._approvals.pop(mint, None)
+            self._evidence_versions.pop(mint, None)
+
     def _position(self, lifecycle_id: str) -> dict | None:
         book = self._db.get_state()["chart_positions"]
         return next((p for p in book if p.get("lifecycle_id") == lifecycle_id), None)
@@ -340,7 +348,7 @@ class AdaptivePaperRuntime:
         """Patch mark-only data against the current lifecycle and version under lock."""
         observation = PositionObservation.model_validate(observation.model_dump())
         observed_at = observation.observed_at
-        if observed_at > utc_now() or type(version) is not int:
+        if observed_at > self._clock() or type(version) is not int:
             return False
         identity = str(lifecycle_id)
         db = self._db
@@ -365,7 +373,7 @@ class AdaptivePaperRuntime:
     async def _quote(self, order: PendingOrder, client: httpx.AsyncClient) -> tuple[dict, int, datetime]:
         is_buy = order.side == "BUY"
         input_mint, output_mint = (SOL_MINT, order.mint) if is_buy else (order.mint, SOL_MINT)
-        requested_at = utc_now()
+        requested_at = self._clock()
         response = await fetch_jupiter_order(
             input_mint=input_mint, output_mint=output_mint, amount_atomic=order.amount_atomic,
             config=self._config, client=client,
@@ -390,12 +398,12 @@ class AdaptivePaperRuntime:
         if is_buy:
             await _validate_e4a_quote_receipt(
                 order, response, out, self._config, quote_received_at=requested_at,
-                client=client, adaptive=True,
+                client=client, adaptive=True, now_dt=self._clock(),
             )
         else:
             await _validate_e4a_quote_timing_and_expiry(
                 response, self._config, quote_received_at=requested_at, client=client,
-                stage="PAPER_EXIT", is_live=False,
+                stage="PAPER_EXIT", is_live=False, now_dt=self._clock(),
             )
         return response, out, requested_at
 
@@ -406,7 +414,7 @@ class AdaptivePaperRuntime:
             raise AdaptiveRejected("ORDER_ALREADY_SETTLED")
 
     def _assert_quote_age(self, requested_at: datetime) -> None:
-        if (utc_now() - requested_at).total_seconds() > self.profile.quote_age_seconds:
+        if (self._clock() - requested_at).total_seconds() > self.profile.quote_age_seconds:
             raise AdaptiveRejected("STALE_QUOTE_AT_SETTLEMENT")
 
     async def execute(self, request: AdaptiveBuy | AdaptiveSell) -> None:
@@ -430,7 +438,7 @@ class AdaptivePaperRuntime:
                 or snapshot.evidence.order_id != request.order_id
             ):
                 raise AdaptiveRejected("MISSING_OR_STALE_APPROVAL")
-            order = self._validate_approval(snapshot, utc_now())
+            order = self._validate_approval(snapshot, self._clock())
             if db._conn.execute(
                 "SELECT 1 FROM adaptive_fills WHERE side = 'BUY' AND mint = ?", [request.mint]
             ).fetchone():
@@ -446,16 +454,16 @@ class AdaptivePaperRuntime:
             if reservation is None:
                 raise AdaptiveRejected(rejection)
         try:
-            safety_started = utc_now()
+            safety_started = self._clock()
             await _validate_e4e_pre_execution_safety(
-                order, config=self._config, db=db, client=client, adaptive=True,
+                order, config=self._config, db=db, client=client, adaptive=True, now_dt=self._clock(),
             )
             quote, out, requested_at = await self._quote(order, client)
             with db._lock:
                 self._assert_unfilled(request.order_id)
                 if self._approvals.get(request.mint) is not snapshot:
                     raise AdaptiveRejected("APPROVAL_SUPERSEDED")
-                now = utc_now()
+                now = self._clock()
                 self._validate_approval(snapshot, now)
                 self._assert_quote_age(requested_at)
                 if (now - safety_started).total_seconds() > self.profile.safety_age_seconds:
@@ -483,10 +491,44 @@ class AdaptivePaperRuntime:
         finally:
             db.release_buy_reservation(reservation)
 
+    def _check_exit_evidence(self, request: AdaptiveSell) -> None:
+        expiry = request.evidence_expires_at
+        if expiry is not None and self._clock() >= expiry:
+            raise AdaptiveRejected("EXIT_EVIDENCE_EXPIRED")
+
+    async def estimate_exit(self, request: AdaptiveSell) -> dict | None:
+        """Validate a full-size quote for observation, without claiming or settling an exit."""
+        with self._db._lock:
+            position = self._position(str(request.lifecycle_id))
+            if not position or position["position_version"] != request.position_version:
+                return None
+            if position["token_amount"] != request.amount_atomic:
+                return None
+        order = self._exit_order(request, position)
+        async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
+            quote, out, requested_at = await self._quote(order, client)
+        with self._db._lock:
+            if self._position(str(request.lifecycle_id)) != position:
+                return None
+            self._assert_quote_age(requested_at)
+        return {"gross_sol": out / LAMPORTS_PER_SOL, "observed_at": requested_at,
+                "source": "JUPITER_ORDER", "router": quote["router"],
+                "pool": position["pair_address"], "quantity": order.amount_atomic}
+
+    @staticmethod
+    def _exit_order(request: AdaptiveSell, position: dict) -> PendingOrder:
+        return PendingOrder(
+            side="SELL", mint=position["mint"], symbol=position["symbol"],
+            pair_address=position["pair_address"], dex_id=position["dex_id"],
+            amount_atomic=request.amount_atomic, reason=request.reason,
+            strategy="ADAPTIVE_PAPER", target_state_after_fill=FocusState.SCANNING,
+        )
+
     async def _sell(self, request: AdaptiveSell, client: httpx.AsyncClient) -> None:
         db = self._db
         identity = str(request.lifecycle_id)
         with db._lock:
+            self._check_exit_evidence(request)
             self._assert_unfilled(request.order_id)
             position = self._position(identity)
             if position is None or (
@@ -499,14 +541,10 @@ class AdaptivePaperRuntime:
             self._exit_claims.add(identity)
         status = "RETRYABLE_FAILURE"
         try:
-            order = PendingOrder(
-                side="SELL", mint=position["mint"], symbol=position["symbol"],
-                pair_address=position["pair_address"], dex_id=position["dex_id"],
-                amount_atomic=request.amount_atomic, reason=request.reason,
-                strategy="ADAPTIVE_PAPER", target_state_after_fill=FocusState.SCANNING,
-            )
+            order = self._exit_order(request, position)
             quote, out, requested_at = await self._quote(order, client)
             with db._lock:
+                self._check_exit_evidence(request)
                 self._assert_quote_age(requested_at)
                 self._assert_unfilled(request.order_id)
                 if self._position(identity) != position:
@@ -524,7 +562,7 @@ class AdaptivePaperRuntime:
                 if status != "SETTLED":
                     db._conn.execute(
                         "INSERT INTO adaptive_exit_attempts VALUES (?, ?, ?, ?)",
-                        [str(request.order_id), identity, utc_now(), status],
+                        [str(request.order_id), identity, self._clock(), status],
                     )
 
     def _settle(
