@@ -1,0 +1,33 @@
+# CDX-004B-REAL-IMPL-3 — Fixed provider fixtures and autonomous evidence-paper runtime
+
+**VERIFIED.** The autonomous lifecycle passed in the network-denied fixture environment. The operator approved the bounded offline implementation, tests and scoped publication in the collaboration session. Directive base `bc3d4744df29167bf51bd012e49b38fad70d2293`, synchronized source `1c281beda37d49cc9dec8980b85dd06c18e1739d`, implementation `9736b50650212c500951bc1c892b11bd1cf43471`. [Directive](../../chatgpt/directives/CGPT-004B-REAL-IMPL-3_transport_runtime.md)
+
+| Files | Verified change |
+| --- | --- |
+| [adaptive_contract_transport.py](../../../adaptive_contract_transport.py) | A single durable charge precedes each fixed-endpoint request. The boundary accepts asynchronous fixture handlers, distinct fake keys, and named request contracts. It scopes the two key headers to Jupiter and Gemini, rejects unsupported endpoints and payloads, binds RPC slot time to one exact account context in the same budget session, and applies a three-second deadline, strict UTF-8 JSON and response caps. Redirects are rejected and 429 records backoff without retry. |
+| [adaptive_quote_transport.py](../../../adaptive_quote_transport.py), [adaptive_mint_evidence.py](../../../adaptive_mint_evidence.py) | Reuses the existing Gecko, DexScreener, Token v2, Gemini and quote parsers with the fixed fixture boundary. The fixed Solana pair uses separate matched RPC IDs and the returned context slot. The existing strict Metis ExactIn quote validator and legacy mock paths remain in use. |
+| [adaptive_evidence_safety.py](../../../adaptive_evidence_safety.py), [adaptive_paper.py](../../../adaptive_paper.py) | The runtime collects once, holds the owned assessment and sends its exact keyed snapshot. A current ENTER only requests deterministic approval. The same snapshot must survive approval and locked settlement checks. The runtime records the key, version, bounded safety and fixed-endpoint fixture provenance in the ledger. The existing store, clock checks, reserve proof and atomic settlement are reused. |
+| [adaptive_candidate_runner.py](../../../adaptive_candidate_runner.py) | The explicit evidence runner shares bounded discovery and admission with the synthetic runner. It preserves separate outcomes for model choice, approval, blocked BUY and settled BUY. Protection runs independently using the existing task and reserved budget. Resumed runtimes only run protection. |
+| [test_adaptive_contract_runtime.py](../../../tests/test_adaptive_contract_runtime.py) | Checks the complete autonomous lifecycle, fixed request and auth shapes, transport denials, stale and superseded responses, storage and slot continuity, exhausted ordinary capacity with a stalled model, shutdown intent, and exit-only recovery. |
+
+**VERIFIED fixture trace.** The scheduler discovered one pinned WSOL pair, collected one Token v2 response, two RPC responses and one pinned market response, sent one keyed Gemini assessment, then made one BUY quote request. The model's ENTER used version 1 and a key derived from the collection ID. Its confidence of 0.01 did not affect deterministic checks. The mint had six decimals and paired at slot 101. At BUY settlement the fixture clock gave an estimated slot age of 1.7 s, monotonic account age of 0.5 s, mark age of 0.3 s, and approval and quote ages of 0.1 s each. The paper BUY spent 0.1 SOL and settled 997,500 token atoms. Protection consumed one reserved DexScreener mark and one reserved exact Jupiter SELL quote. It settled all 997,500 token atoms for 99,750,000 simulated lamports. Two assumed 0.00001 SOL network fees yielded final cash of 2.99973 SOL and lifecycle and session PnL of −0.00027 SOL. Total attempts were seven ordinary and two protected. The test drove the scheduler using fixture responses and the clock.
+
+**VERIFIED failure and recovery.** A newer exact-mint veto superseded a stalled assessment before its ENTER could request a quote. Stale ENTER and rejected BUY remained unfilled without automatic entry retry. Protected SELL completed while a fixture model call was stalled and all nine ordinary rolling slots were consumed. At the shutdown cutoff the runner retained the unresolved SELL intent when a fresh quote was unavailable. A separate exit-only reopen reconciled and exited with a fresh quote despite missing safety storage and an unverified BUY clock flag.
+
+## Verification
+
+**VERIFIED.** Cached Python 3.12, stripped environment, verified seccomp IPv4/IPv6 socket denial and isolated temporary databases. Each `bash /tmp/chibi-real-impl3-shard.sh <files>` invocation used a 120-second timeout and `pytest -q -p pytest_asyncio.plugin -p no:cacheprovider --basetemp=<isolated>`.
+
+| Exact file arguments | Result |
+| --- | --- |
+| `tests/test_adaptive_contract_runtime.py` | 30 passed in 11.11 s |
+| `tests/test_adaptive_evidence_safety.py tests/test_adaptive_mint_evidence.py tests/test_adaptive_quote.py` | 85 passed in 5.49 s |
+| `tests/test_adaptive_paper.py` | 85 passed in 12.66 s |
+| `tests/test_adaptive_runner.py` | 40 passed in 3.50 s |
+| `tests/test_e4a_approval_quote_integrity.py tests/test_e4b_execution_pool_integrity.py tests/test_e4c_reservation_risk.py tests/test_e4d_transaction_reconciliation.py tests/test_e4e_safety_freshness.py` | 41 passed in 9.03 s |
+
+**VERIFIED.** 281 focused tests passed and the staged diff check passed. An early test sampled the transient position after autonomous protection had already closed it. The final assertion uses the durable BUY and SELL records and their shared lifecycle ID. Full regression, lint and frontend verification remain open. Zero operational provider requests, actual credential or existing DB/WAL access, conversation-triggered service starts, wallet operations or signed transactions.
+
+**OBSERVED.** The earlier qualification reports sampled the fixed endpoints and header scopes. This pass used synthetic data behind the sampled endpoints. Real TLS handshakes, clock synchronization, true chain-state and upstream market ages, actual provider limits and fixed costs, and economic viability remain **UNKNOWN**. The fixture adapter has no real network transport or CLI startup entry point. A separately approved real adapter would require a trusted source and clock, reviewed TLS and credential injection, and authorized spend and startup gates. [Provider sample](CDX-004B-QUAL_provider_contracts.md) · [Paired RPC sample](CDX-004B-SAFETY-QUAL-R2_paired_rpc.md)
+
+**Next gate.** Independent review of the offline lifecycle. REAL-IMPL-4 provenance and readiness, actual transport or provider spend, 4C startup and deployment require separate authorization.
