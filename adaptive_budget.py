@@ -27,13 +27,19 @@ class AttemptDenied(ValueError):
 class CandidateBudget:
     """Single offline session with atomic rolling and session attempt limits."""
 
-    def __init__(self, clock, *, wall_clock=None, connection=None, lock=None, resume=False, profile=SYNTHETIC_PROFILE, session_id=None):
+    def __init__(
+        self, clock, *, wall_clock=None, connection=None, lock=None, resume=False,
+        profile=SYNTHETIC_PROFILE, session_id=None, continuous=False,
+    ):
         if profile not in (SYNTHETIC_PROFILE, *EVIDENCE_BUDGETS):
             raise AttemptDenied("UNKNOWN_BUDGET_PROFILE")
         if session_id is not None and (profile != ACTUAL_PROFILE or type(session_id) is not UUID or not session_id.int):
             raise AttemptDenied("INVALID_PLANNED_SESSION_ID")
         if profile in EVIDENCE_BUDGETS and (connection is None or wall_clock is None):
             raise AttemptDenied("EVIDENCE_BUDGET_REQUIRES_JOURNAL")
+        if continuous and (profile != ACTUAL_PROFILE or session_id is None):
+            raise AttemptDenied("CONTINUOUS_ACTUAL_AUTHORIZATION_REQUIRED")
+        self.continuous = continuous
         self._profile = profile
         self._ordinary = EVIDENCE_ORDINARY if profile in EVIDENCE_BUDGETS else ORDINARY
         self._rolling = EVIDENCE_ROLLING if profile in EVIDENCE_BUDGETS else ROLLING
@@ -56,6 +62,7 @@ class CandidateBudget:
         self._counts = Counter()
         self._blocked = {}
         self._halt_entries = False
+        self._drain_started = None
         self._last_protection = {}
         if resume:
             if connection is None or wall_clock is None:
@@ -64,12 +71,20 @@ class CandidateBudget:
                 self._recover_journal()
         elif connection is not None:
             self._initialize_journal()
+            if continuous:
+                self._resume_utc = self._started_utc
 
     def _utc(self):
         now = self._wall_clock()
         if now.utcoffset() is None:
             raise AttemptDenied("INVALID_UTC_CLOCK")
         return now.astimezone(timezone.utc)
+
+    def _cutoffs(self, start):
+        # Equal timestamps encode a continuous journal without changing the legacy schema.
+        return (start, start) if self.continuous else (
+            start + timedelta(seconds=900), start + timedelta(seconds=960),
+        )
 
     def _initialize_journal(self):
         # The owner creates this only for a new isolated candidate database.
@@ -93,7 +108,7 @@ class CandidateBudget:
         self.session_id = self.session_id or uuid4()
         self._connection.execute(
             "INSERT INTO adaptive_candidate_session VALUES (?, ?, ?, ?)",
-            [str(self.session_id), start, start + timedelta(seconds=900), start + timedelta(seconds=960)],
+            [str(self.session_id), start, *self._cutoffs(start)],
         )
         self._connection.execute(
             "INSERT INTO adaptive_candidate_journal_head VALUES (?, ?, 0)",
@@ -112,9 +127,7 @@ class CandidateBudget:
         if expected_session_id is not None and self.session_id != expected_session_id:
             raise AttemptDenied("RECOVERY_SESSION_ID_MISMATCH")
         self._started_utc = self._last_utc = start
-        if not isinstance(self.session_id, UUID) or start is None or (
-            entry_end != start + timedelta(seconds=900) or end != start + timedelta(seconds=960)
-        ):
+        if not isinstance(self.session_id, UUID) or start is None or (entry_end, end) != self._cutoffs(start):
             raise AttemptDenied("INVALID_CANDIDATE_SESSION")
         journal = self._connection.execute(
             "SELECT sequence, happened_at, elapsed_seconds, provider, protection, backoff_seconds "
@@ -142,6 +155,8 @@ class CandidateBudget:
             if provider not in self._rolling:
                 raise AttemptDenied("INVALID_CANDIDATE_JOURNAL_PROVIDER")
             if type(protection) is bool and backoff is None:
+                if self.continuous and not protection:
+                    self._continuous_entry_check()
                 self._check_attempt(provider, protection, elapsed)
                 self._apply_attempt(provider, protection, elapsed)
                 unpaired[provider] += 1
@@ -206,10 +221,10 @@ class CandidateBudget:
         return self._base_elapsed + (now - self._started)
 
     def _past_deadline(self, elapsed, deadline):
-        return elapsed + self._deadline_credit >= deadline or (
+        return not self.continuous and (elapsed + self._deadline_credit >= deadline or (
             self._connection is not None
             and (self._last_utc - self._started_utc).total_seconds() >= deadline
-        )
+        ))
 
     def phase(self):
         with self._lock:
@@ -217,7 +232,9 @@ class CandidateBudget:
 
     def _checkpoint_phase(self, elapsed):
         phase = "ENTRY"
-        if self._past_deadline(elapsed, 960):
+        if self.continuous and self._drain_started is not None:
+            phase = "ENDED" if elapsed - self._drain_started >= 60 else "SHUTDOWN"
+        elif self._past_deadline(elapsed, 960):
             phase = "ENDED"
         elif self._past_deadline(elapsed, 900):
             phase = "SHUTDOWN"
@@ -234,6 +251,10 @@ class CandidateBudget:
         """Return providers with durable attempts, including replayed attempts."""
         with self._lock:
             return {provider for provider, _lane in self._counts}
+
+    def has_exit_attempt(self):
+        with self._lock:
+            return self._counts["jupiter", True] < RESERVED["jupiter"]
 
     def status_snapshot(self):
         """Inspect previously charged counts and clocks without advancing the journal."""
@@ -253,9 +274,11 @@ class CandidateBudget:
                 ) > 2)
             ):
                 phase = "CLOCK_UNAVAILABLE"
-            elif max((utc - self._started_utc).total_seconds(), elapsed + self._deadline_credit) >= 960:
+            elif self.continuous and self._drain_started is not None:
+                phase = "ENDED" if elapsed - self._drain_started >= 60 else "SHUTDOWN"
+            elif not self.continuous and max((utc - self._started_utc).total_seconds(), elapsed + self._deadline_credit) >= 960:
                 phase = "ENDED"
-            elif max((utc - self._started_utc).total_seconds(), elapsed + self._deadline_credit) >= 900:
+            elif not self.continuous and max((utc - self._started_utc).total_seconds(), elapsed + self._deadline_credit) >= 900:
                 phase = "SHUTDOWN"
             usage = []
             for protection, caps in ((False, self._ordinary), (True, RESERVED)):
@@ -268,8 +291,8 @@ class CandidateBudget:
             return {
                 "session_id": self.session_id, "phase": phase,
                 "started_at": self._started_utc,
-                "entry_ends_at": self._started_utc + timedelta(seconds=900),
-                "shutdown_ends_at": self._started_utc + timedelta(seconds=960),
+                "entry_ends_at": None if self.continuous else self._cutoffs(self._started_utc)[0],
+                "shutdown_ends_at": None if self.continuous else self._cutoffs(self._started_utc)[1],
                 "usage": usage, "ordinary_halted": self._halt_entries,
                 "providers_in_backoff": sorted(
                     provider for provider, end in self._blocked.items() if elapsed < end
@@ -293,6 +316,20 @@ class CandidateBudget:
         with self._lock:
             self._halt_entries = True
 
+    def begin_drain(self):
+        """Start the 60-second operator shutdown reserve once, on the budget clock."""
+        with self._lock:
+            self._halt_entries = True
+            if self.continuous and self._drain_started is None:
+                self._drain_started = self._elapsed()
+
+    def _continuous_entry_check(self):
+        if any(self._counts[provider, False] >= cap for provider, cap in self._ordinary.items()):
+            raise AttemptDenied("ORDINARY_PROVIDER_BUDGET_EXHAUSTED")
+        if any(self._counts[provider, True] for provider in RESERVED):
+            # Full 960-second coverage must be available before a new exposure.
+            raise AttemptDenied("INSUFFICIENT_PROTECTION_RESERVE")
+
     def require_dispatch(self, *, protection):
         """Recheck cutoff after the durable charge and client preparation."""
         with self._lock:
@@ -302,6 +339,13 @@ class CandidateBudget:
                 raise AttemptDenied("REQUEST_CUTOFF")
             if not protection and self._halt_entries:
                 raise AttemptDenied("ENTRY_HALTED")
+            if self.continuous:
+                if self._drain_started is not None:
+                    remaining = 60 - (elapsed - self._drain_started)
+                    if remaining <= 0:
+                        raise AttemptDenied("REQUEST_CUTOFF")
+                    return remaining
+                return float("inf")
             used = elapsed + self._deadline_credit
             if self._connection is not None:
                 used = max(used, (self._last_utc - self._started_utc).total_seconds())
@@ -313,6 +357,9 @@ class CandidateBudget:
             elapsed = self._elapsed()
             if self._checkpoint_phase(elapsed) != "ENTRY" or self._halt_entries:
                 raise AttemptDenied("ENTRY_HALTED")
+            if self.continuous:
+                self._continuous_entry_check()
+                return
             # Half-open [elapsed, 960): the first attempt can occur immediately.
             for provider, cadence in CADENCE.items():
                 required = ceil((960 - elapsed) / cadence)
@@ -323,7 +370,12 @@ class CandidateBudget:
         """Charge before I/O. A failed or cancelled request remains counted."""
         with self._lock:
             elapsed = self._elapsed()
-            self._checkpoint_phase(elapsed)
+            phase = self._checkpoint_phase(elapsed)
+            if self.continuous:
+                if phase == "ENDED":
+                    raise AttemptDenied("REQUEST_CUTOFF")
+                if not protection:
+                    self._continuous_entry_check()
             self._check_attempt(provider, protection, elapsed)
             self._record(elapsed, provider, protection=protection)
             self._apply_attempt(provider, protection, elapsed)

@@ -1,0 +1,11 @@
+[Unit]
+Description=CHIBI loopback paper dashboard
+
+[Service]
+Type=exec
+WorkingDirectory=@RELEASE@/dashboard
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 @NODE@ @RELEASE@/dashboard/node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3000
+UMask=0077
+NoNewPrivileges=yes
+Restart=no
+TimeoutStopSec=15

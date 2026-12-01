@@ -83,6 +83,7 @@ class _CandidateSession:
                     "pending_exit": pending[-1] if pending else None,
                     "unresolved_exposure": bool(positions) and (
                         budget["phase"] in ("ENDED", "CLOCK_UNAVAILABLE")
+                        or protection == "PROTECTION_BUDGET_EXHAUSTED"
                         or self._status in ("FAILED", "CANCELLED", "COMPLETED")
                     ),
                     "budget": budget, "events": events, "latest_settlement": self._latest_settlement(),
@@ -106,6 +107,10 @@ class _CandidateSession:
             return "ORDINARY_PROVIDER_BUDGET_EXHAUSTED"
         if positions:
             return "ENTRY_SLOT_OCCUPIED"
+        if self._runtime._candidate_budget.continuous and any(
+            row["used"] for row in budget["usage"] if row["lane"] == "reserved"
+        ):
+            return "INSUFFICIENT_PROTECTION_RESERVE"
         return None
 
     @staticmethod

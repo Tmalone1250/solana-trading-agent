@@ -176,6 +176,17 @@ class AdverseStore:
         except OSError:
             raise SafetyStoreRejected("ACTUAL_SESSION_CLAIM_FAILED") from None
 
+    def require_actual_claim(self, session_id):
+        if self._expected[1] != ACTUAL_PROFILE or type(session_id) is not UUID or not session_id.int:
+            raise SafetyStoreRejected("ACTUAL_SESSION_CLAIM_INVALID")
+        self._state()
+        try:
+            stamp = _owned(self.path.parent / f".session-{session_id}.claimed")
+            if stamp[2] != 0:
+                raise ValueError
+        except (OSError, ValueError):
+            raise SafetyStoreRejected("ACTUAL_SESSION_CLAIM_MISSING") from None
+
     def close(self):
         try:
             if self._conn is not None:

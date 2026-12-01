@@ -83,8 +83,11 @@ def _match_grant(plan, grant, now):
         or not plan.session_id.int or plan.session_id == plan.owner
         or plan.owner != grant.owner or plan.session_id != grant.session_id
         or str(plan.session_db) != grant.session_db or plan.startup != grant.startup
-        or _sha(plan) != grant.plan_digest or now >= grant.start_before or now >= grant.stop_at
-        or (plan.startup == "new" and (grant.stop_at - now).total_seconds() <= 960)
+        or _sha(plan) != grant.plan_digest
+        or (not grant.continuous and (
+            now >= grant.start_before or now >= grant.stop_at
+            or (plan.startup == "new" and (grant.stop_at - now).total_seconds() <= 960)
+        ))
         or _sha(plan.preflight()) != grant.profile_digest
     ):
         raise ActualActivationDenied("ACTUAL_SESSION_GRANT_MISMATCH")
@@ -123,12 +126,12 @@ def _preserve_intent(runtime):
 
 async def _supervise(runtime, runner, stop):
     budget = runtime._candidate_budget
-    if runtime._recovered_candidate or stop.is_set():
+    if (runtime._recovered_candidate and not budget.continuous) or stop.is_set():
         budget.halt_entries()
         stop.set()
 
     protection = asyncio.create_task(runner.protection.run(stop))
-    entry = None if stop.is_set() else asyncio.create_task(runner.run_entries())
+    entry = None if stop.is_set() or runtime._recovered_candidate else asyncio.create_task(runner.run_entries())
     waiter = asyncio.create_task(stop.wait())
     tasks = {protection, waiter}
     if entry is not None:
@@ -164,8 +167,8 @@ async def _supervise(runtime, runner, stop):
     )
 
 
-async def _run_owned(plan, open_runtime, *, stop=None, install_signals=True):
-    """Shared orchestration. No socket or telemetry listener is created here."""
+async def _run_owned(plan, open_runtime, *, stop=None, install_signals=True, supervise=_supervise):
+    """Own the runtime and allow in-process supervision with or without telemetry."""
     loop = asyncio.get_running_loop()
     stop = asyncio.Event() if stop is None else stop
     runtime = None
@@ -186,10 +189,10 @@ async def _run_owned(plan, open_runtime, *, stop=None, install_signals=True):
         try:
             await asyncio.sleep(0)
             runner = EvidenceCandidateRunner(runtime, policy=plan.runner_policy)
+            return await supervise(runtime, runner, stop)
         except BaseException:
             _preserve_intent(runtime)
             raise
-        return await _supervise(runtime, runner, stop)
     finally:
         try:
             if runtime is not None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from decimal import Decimal
 from math import isfinite
 from uuid import UUID
@@ -73,7 +74,10 @@ class SyntheticCandidateProtection:
         runtime = self._runtime
         runtime._reconcile_candidate_exit()
         positions = runtime.portfolio()["chart_positions"]
-        phase = runtime._candidate_budget.phase()
+        budget = runtime._candidate_budget
+        if drain:
+            budget.begin_drain()
+        phase = budget.phase()
         if phase == "ENDED":
             self._status("UNRESOLVED_AT_SHUTDOWN" if positions else "ENDED", degraded=True)
             return False
@@ -90,9 +94,16 @@ class SyntheticCandidateProtection:
             self._lifecycle = lifecycle
             self._market_started = self._market = None
 
-        trigger = "SESSION_SHUTDOWN" if drain or phase == "SHUTDOWN" else None
+        continuous_recovery = budget.continuous and runtime._recovered_candidate
+        coverage_ends = budget.continuous and (
+            runtime._clock() - datetime.fromisoformat(position["opened_at"])
+        ).total_seconds() >= 900
+        trigger = "SESSION_SHUTDOWN" if drain or phase == "SHUTDOWN" or continuous_recovery or coverage_ends else None
         request = runtime._protection_request(lifecycle, trigger)
         if request is not None:
+            if budget.continuous and not budget.has_exit_attempt():
+                self._status("PROTECTION_BUDGET_EXHAUSTED", degraded=True)
+                return not drain
             await self._exit(request)
             return not (drain and self.status == "EXIT_SETTLED")
 

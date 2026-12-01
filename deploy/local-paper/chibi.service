@@ -1,0 +1,11 @@
+[Unit]
+Description=CHIBI actual-market paper owner and loopback telemetry
+
+[Service]
+Type=exec
+WorkingDirectory=@RELEASE@
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin PYTHONPATH=@PYTHON_DEPS@ @PYTHON@ -sB -m adaptive_local_paper serve
+UMask=0077
+NoNewPrivileges=yes
+Restart=no
+TimeoutStopSec=80

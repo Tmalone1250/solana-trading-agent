@@ -63,8 +63,8 @@ export interface CandidateSession {
     session_id: string;
     phase: "ENTRY" | "SHUTDOWN" | "ENDED" | "CLOCK_UNAVAILABLE";
     started_at: string;
-    entry_ends_at: string;
-    shutdown_ends_at: string;
+    entry_ends_at: string | null;
+    shutdown_ends_at: string | null;
     usage: { provider: string; lane: "ordinary" | "reserved"; used: number; remaining: number }[];
     ordinary_halted: boolean;
     providers_in_backoff: string[] | null;

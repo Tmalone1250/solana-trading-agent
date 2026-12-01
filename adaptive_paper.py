@@ -222,6 +222,7 @@ class AdaptivePaperRuntime:
     _evidence_safety = None
     _contract_fixture = None
     _planned_session_id = None
+    _continuous_actual = False
 
     def __init__(
         self, config_path: Path, db_path: Path, *, handler, resume: bool = False,
@@ -257,7 +258,7 @@ class AdaptivePaperRuntime:
                 CandidateBudget(self._monotonic, wall_clock=self._clock,
                                 connection=self._db._conn, lock=self._db._lock,
                                 resume=self._recovered_candidate, profile=self._budget_profile,
-                                session_id=self._planned_session_id)
+                                session_id=self._planned_session_id, continuous=self._continuous_actual)
                 if self._candidate else None
             )
             if self._recovered_candidate:
@@ -1124,7 +1125,7 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
             self._contract_fixture = FixtureContractTransport(handler, fixture_keys)
             self._ownership += ("fixed-endpoint-fixture-v1",)
         self._safety_store = None
-        if not resume:
+        if not resume or self._continuous_actual:
             self._safety_store = AdverseStore(safety_directory, owner, profile=self._budget_profile)
         self._evidence_safety = EvidenceSafety(
             self, self._safety_store, owner, self._clock_sampler(clock_synchronized), minimum, historical_fixture,
@@ -1273,7 +1274,7 @@ class EvidencePaperRuntime(AdaptivePaperRuntime):
 
 
 class ActualPaperRuntime(EvidencePaperRuntime):
-    """Prepared composition for subsequent authorization. It cannot be constructed in this build."""
+    """Owned actual-market paper runtime behind an explicit activation grant."""
 
     _budget_profile = ACTUAL_PROFILE
 
@@ -1292,6 +1293,9 @@ class ActualPaperRuntime(EvidencePaperRuntime):
             raise AdaptiveRejected("ACTUAL_SESSION_GRANT_MISMATCH")
         _match_grant(plan, grant, utc_now())
         self._planned_session_id = grant.session_id
+        self._continuous_actual = grant.continuous
+        if grant.continuous:
+            self._runner_policy_digest = sha256(plan.runner_policy.model_dump_json().encode()).hexdigest()
         self._kernel_clock = LinuxPaperClock()
         self._contract_fixture = ActualContractTransport(credentials)
 
@@ -1305,9 +1309,14 @@ class ActualPaperRuntime(EvidencePaperRuntime):
         )
 
         try:
-            if self._candidate_budget.status_snapshot()["shutdown_ends_at"] > grant.stop_at:
+            if not grant.continuous and self._candidate_budget.status_snapshot()["shutdown_ends_at"] > grant.stop_at:
                 raise AdaptiveRejected("ACTUAL_SESSION_HORIZON_MISMATCH")
             self._contract_fixture._bind_owned_budget(self._candidate_budget)
+            if grant.continuous and resume and not (
+                self.portfolio()["chart_positions"] or self._pending_candidate_exit()
+            ):
+                # Reconciliation ran under exit-only rules before reopening admission.
+                self._recovered_candidate = self._protection_degraded = False
         except BaseException:
             self.close()
             raise
@@ -1315,7 +1324,15 @@ class ActualPaperRuntime(EvidencePaperRuntime):
     def _own_directory(self, db_path, resume):
         if not resume:
             self._safety_store.claim_actual_session(self._planned_session_id)
+        elif self._continuous_actual:
+            self._safety_store.require_actual_claim(self._planned_session_id)
         return super()._own_directory(db_path, resume)
+
+    def _ownership_profile(self):
+        base = super()._ownership_profile()
+        if self._continuous_actual:
+            return json.dumps((base, "CGPT-005", self._runner_policy_digest))
+        return base
 
     def _check_runtime_profile(self):
         super()._check_runtime_profile()

@@ -90,8 +90,8 @@ class CandidateBudgetView(ReadOnlyModel):
     session_id: UUID
     phase: Literal["ENTRY", "SHUTDOWN", "ENDED", "CLOCK_UNAVAILABLE"]
     started_at: AwareDatetime
-    entry_ends_at: AwareDatetime
-    shutdown_ends_at: AwareDatetime
+    entry_ends_at: AwareDatetime | None
+    shutdown_ends_at: AwareDatetime | None
     usage: tuple[BudgetUse, ...]
     ordinary_halted: bool
     providers_in_backoff: tuple[str, ...] | None
@@ -257,6 +257,6 @@ def create_adaptive_telemetry_app(source: SnapshotSource | None = None) -> FastA
     return app
 
 
-def local_adaptive_telemetry_config(source: SnapshotSource | None = None) -> Config:
+def local_adaptive_telemetry_config(source: SnapshotSource | None = None, **options) -> Config:
     """Prepare the loopback-only configuration for the local dashboard."""
-    return Config(create_adaptive_telemetry_app(source), host=HOST, port=PORT)
+    return Config(create_adaptive_telemetry_app(source), host=HOST, port=PORT, **options)

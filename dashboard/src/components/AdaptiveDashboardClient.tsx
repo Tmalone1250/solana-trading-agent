@@ -163,10 +163,10 @@ function CandidateSessionPanel({ session }: { session: CandidateSession }) {
         {session.unresolved_exposure && " · Unresolved exposure"}
       </p>
       {session.entry_halt && <p className="mt-1 text-amber-300">Entries paused · {displayStatus(session.entry_halt)}</p>}
-      <dl className="mt-3 grid gap-2 sm:grid-cols-2">
+      {session.budget.entry_ends_at && session.budget.shutdown_ends_at && <dl className="mt-3 grid gap-2 sm:grid-cols-2">
         <div><dt className="text-slate-400">Entry cutoff</dt><dd>{new Date(session.budget.entry_ends_at).toISOString()}</dd></div>
         <div><dt className="text-slate-400">Shutdown cutoff</dt><dd>{new Date(session.budget.shutdown_ends_at).toISOString()}</dd></div>
-      </dl>
+      </dl>}
       {session.clock_status && <p className="mt-2">Clock · {displayStatus(session.clock_status)}</p>}
       {safety && (
         <details className="mt-3">

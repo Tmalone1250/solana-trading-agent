@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -216,36 +217,27 @@ class ActualSessionGrant:
     profile_digest: str
     session_db: str
     startup: str
-    start_before: datetime
-    stop_at: datetime
+    start_before: datetime | None
+    stop_at: datetime | None
+
+    @property
+    def continuous(self):
+        return self.start_before is None and self.stop_at is None
+
+
+_local_paper_grant: ContextVar[ActualSessionGrant | None] = ContextVar("local_paper_grant", default=None)
 
 
 def _require_actual_activation() -> ActualSessionGrant:
-    from datetime import timedelta, timezone
-
-    grant = ActualSessionGrant(
-        owner=UUID("64f94b8a-8b67-4180-a767-4c4b5c5d45f8"),
-        session_id=UUID("70aa0fed-bedb-4d58-9432-069df8da5a65"),
-        plan_digest="29aeaf5fc27c062e31de4efd8e5d239089ea7fb0e3bbfc428413099eee707a57",
-        profile_digest="0a2437130c775512305851bacf74b4120ee288865cc430bf00744f422c0b76dd",
-        session_db=(
-            "/home/tmalone1250/.chibi/sessions/70aa0fed-bedb-4d58-9432-069df8da5a65/"
-            "session.actual-paper.adaptive.duckdb"
-        ),
-        startup="new",
-        start_before=datetime(2026, 12, 1, 17, 54, tzinfo=timezone.utc),
-        stop_at=datetime(2026, 12, 1, 18, 10, 15, tzinfo=timezone.utc),
-    )
-    opening = grant.start_before - timedelta(seconds=120)
-    if not opening <= datetime.now(timezone.utc) < grant.stop_at:
+    grant = _local_paper_grant.get()
+    if grant is None:
         raise ActualActivationDenied("ACTUAL_PAPER_ACTIVATION_DISABLED")
-    # Startup callers check start_before. In-flight protection retains stop_at.
     return grant
 
 
 def _remaining_window(budget, clock, protection, grant):
     remaining = budget.require_dispatch(protection=protection)
-    if grant is not None:
+    if grant is not None and not grant.continuous:
         grant_remaining = (grant.stop_at - clock()).total_seconds()
         if grant_remaining <= 0:
             raise ActualActivationDenied("ACTUAL_SESSION_GRANT_EXPIRED")
@@ -283,7 +275,8 @@ class _FixedContractTransport:
             grant = _require_actual_activation()
             if (
                 type(grant) is not ActualSessionGrant or budget is not self._owned_budget
-                or budget.session_id != grant.session_id or clock() >= grant.stop_at
+                or budget.session_id != grant.session_id
+                or (not grant.continuous and clock() >= grant.stop_at)
             ):
                 raise ActualActivationDenied("ACTUAL_SESSION_GRANT_MISMATCH")
             profile = ACTUAL_PROFILE
@@ -434,7 +427,10 @@ class ActualContractTransport(_FixedContractTransport):
 
     def _bind_owned_budget(self, budget):
         grant = _require_actual_activation()
-        if self._owned_budget is not None or budget.profile != ACTUAL_PROFILE or budget.session_id != grant.session_id:
+        if (
+            self._owned_budget is not None or budget.profile != ACTUAL_PROFILE
+            or budget.session_id != grant.session_id or budget.continuous != grant.continuous
+        ):
             raise ActualActivationDenied("ACTUAL_SESSION_BUDGET_MISMATCH")
         # A replayed charge could have reached the network just before exit.
         # Give previously attempted providers a full cooldown on each bind.

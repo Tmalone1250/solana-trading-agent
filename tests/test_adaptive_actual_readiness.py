@@ -42,19 +42,10 @@ def freeze_actual_gate(monkeypatch, instant):
 
 
 @pytest.mark.parametrize("instant", [OPENING, START_BEFORE, STOP_AT - timedelta(microseconds=1)])
-def test_actual_gate_pins_one_grant_and_allows_running_protection_until_stop(monkeypatch, instant):
+def test_retired_timed_grant_cannot_activate_transport(monkeypatch, instant):
     freeze_actual_gate(monkeypatch, instant)
-    assert contracts._require_actual_activation() == contracts.ActualSessionGrant(
-        owner=UUID("64f94b8a-8b67-4180-a767-4c4b5c5d45f8"),
-        session_id=UUID("70aa0fed-bedb-4d58-9432-069df8da5a65"),
-        plan_digest="29aeaf5fc27c062e31de4efd8e5d239089ea7fb0e3bbfc428413099eee707a57",
-        profile_digest="0a2437130c775512305851bacf74b4120ee288865cc430bf00744f422c0b76dd",
-        session_db=(
-            "/home/tmalone1250/.chibi/sessions/70aa0fed-bedb-4d58-9432-069df8da5a65/"
-            "session.actual-paper.adaptive.duckdb"
-        ),
-        startup="new", start_before=START_BEFORE, stop_at=STOP_AT,
-    )
+    with pytest.raises(ActualActivationDenied, match="ACTUAL_PAPER_ACTIVATION_DISABLED"):
+        contracts._require_actual_activation()
 
 
 @pytest.mark.parametrize("instant", [OPENING - timedelta(microseconds=1), STOP_AT])

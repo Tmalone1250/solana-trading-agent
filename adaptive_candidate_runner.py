@@ -88,7 +88,12 @@ class _CandidateRunner:
     async def run_entries(self):
         if not self.runtime._recovered_candidate:
             while self.runtime._candidate_budget.phase() == "ENTRY":
-                await self.entry_once()
+                halt = await self.entry_once()
+                if self.runtime._candidate_budget.continuous and halt in (
+                    "ENTRY_HALTED", "ORDINARY_PROVIDER_BUDGET_EXHAUSTED",
+                    "INSUFFICIENT_PROTECTION_RESERVE", "CANDIDATE_SESSION_LOSS_HIT",
+                ):
+                    break
                 await asyncio.sleep(min(self.policy.discovery_interval, self.policy.retry_interval))
 
     def _event(self, status, mint=None, *, reason=None):
@@ -123,7 +128,13 @@ class _CandidateRunner:
                 self._admission()
                 await self._entry_cycle()
             except (AdaptiveRejected, AttemptDenied, CandidateQuoteRejected, EvidenceSafetyRejected) as exc:
-                self._event("ENTRY_BLOCKED", reason=denial_code(exc))
+                reason = denial_code(exc)
+                if (
+                    not self.runtime._candidate_budget.continuous or not self.events
+                    or (self.events[-1].status, self.events[-1].reason) != ("ENTRY_BLOCKED", reason)
+                ):
+                    self._event("ENTRY_BLOCKED", reason=reason)
+                return reason
             except ValidationError:
                 self._event("ENTRY_EVIDENCE_INVALID")
 
