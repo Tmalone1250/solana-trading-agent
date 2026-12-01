@@ -716,7 +716,7 @@ async def test_candidate_rollback_after_trade_insert(candidate_fixture, monkeypa
 
 @pytest.mark.asyncio
 async def test_candidate_sell_cas_blocks_stale_version_and_concurrent_exit(candidate_fixture):
-    runtime, now, _, _, _, _ = candidate_fixture
+    runtime, now, mono, _, _, _ = candidate_fixture
     evidence = approval(at=now[0])
     runtime.approve(evidence)
     await runtime.execute(buy(evidence))
@@ -751,6 +751,9 @@ async def test_candidate_sell_cas_blocks_stale_version_and_concurrent_exit(candi
     assert updated["position_version"] == 2
     with pytest.raises(AdaptiveRejected, match="POSITION_IDENTITY_VERSION_OR_QUANTITY_CHANGED"):
         await runtime.execute(sell(position))
+    with pytest.raises(AdaptiveRejected, match="PROTECTION_CADENCE"):
+        await runtime.execute(sell(updated))
+    mono[0] += 15
     await runtime.execute(sell(updated))
     assert len(runtime.closed_trades()) == 1
 
@@ -800,3 +803,23 @@ async def test_candidate_rechecks_provider_utc_expiry_under_lock(candidate_fixtu
         await runtime.execute(buy(evidence))
     assert runtime._db.get_recent_trades() == []
     assert not state_ledger.get_inflight_buy_reservations(runtime._db.db_path)
+
+
+@pytest.mark.asyncio
+async def test_candidate_exit_uses_reserved_capacity_under_ordinary_exhaustion(candidate_fixture):
+    runtime, now, _, calls, _, _ = candidate_fixture
+    evidence = approval(at=now[0])
+    runtime.approve(evidence)
+    await runtime.execute(buy(evidence))
+    [position] = runtime.portfolio()["chart_positions"]
+    exit_request = sell(position)
+    preview = runtime._exit_order(exit_request, position)
+    for _ in range(3):
+        await runtime.inspect_candidate_quote(preview)
+    with pytest.raises(AdaptiveRejected, match="ROLLING_ATTEMPT_LIMIT"):
+        await runtime.inspect_candidate_quote(preview)
+    await runtime.execute(exit_request)
+    assert len(calls) == 5 and len(runtime.closed_trades()) == 1
+    assert runtime._db._conn.execute(
+        "SELECT protection FROM adaptive_candidate_budget_events ORDER BY sequence"
+    ).fetchall() == [(False,), (False,), (False,), (False,), (True,)]

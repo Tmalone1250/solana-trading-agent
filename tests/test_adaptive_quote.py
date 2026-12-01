@@ -1,15 +1,19 @@
 """Sanitized Metis examples and fail-closed offline receipt behavior."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
+import duckdb
 import httpx
 import pytest
 
 from adaptive_budget import AttemptDenied, CandidateBudget
 from adaptive_quote import CandidateQuoteRejected, validate_metis_candidate
-from adaptive_quote_transport import fetch_candidate_quote
+from adaptive_quote_transport import (
+    fetch_candidate_quote, fetch_pinned_market, fetch_token_v2_search, fetch_token_v2_trending,
+)
 from config import SOL_MINT
 from solders.pubkey import Pubkey
 
@@ -121,6 +125,8 @@ def test_monotonic_age_and_provider_expiry():
 def test_budget_reserve_limits_and_shutdown_horizon():
     elapsed = [0]
     budget = CandidateBudget(lambda: elapsed[0])
+    budget.require_entry_reserve()
+    budget.charge("jupiter", protection=True)
     with pytest.raises(AttemptDenied, match="INSUFFICIENT_PROTECTION_RESERVE"):
         budget.require_entry_reserve()
     elapsed[0] = 15
@@ -176,3 +182,123 @@ async def test_transport_does_not_follow_retry_or_send_credentials(status):
             budget.charge("jupiter", protection=True)
         with pytest.raises(AttemptDenied, match="ENTRY_HALTED"):
             budget.require_entry_reserve()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_quote_charge_persists_and_session_cannot_reset(tmp_path):
+    path = str(tmp_path / "budget.duckdb")
+    entered = asyncio.Event()
+
+    async def handler(request):
+        entered.set()
+        await asyncio.Future()
+
+    with duckdb.connect(path) as db:
+        budget = CandidateBudget(lambda: 0, wall_clock=lambda: NOW, connection=db)
+        task = asyncio.create_task(fetch_candidate_quote(
+            httpx.MockTransport(handler), budget, lambda: NOW,
+            input_mint=BONK, output_mint=SOL_MINT, amount=9, protection=True,
+        ))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    with duckdb.connect(path) as db:
+        assert db.execute(
+            "SELECT provider, protection FROM adaptive_candidate_budget_events"
+        ).fetchall() == [("jupiter", True)]
+        started, entry_end, shutdown_end = db.execute(
+            "SELECT started_at, entry_ends_at, shutdown_ends_at FROM adaptive_candidate_session"
+        ).fetchone()
+        assert (started, entry_end, shutdown_end) == (
+            NOW, NOW + timedelta(minutes=15), NOW + timedelta(minutes=16),
+        )
+        with pytest.raises(duckdb.CatalogException):
+            CandidateBudget(lambda: 0, wall_clock=lambda: NOW, connection=db)
+
+
+def test_journal_rejects_clock_rollback_and_wall_deadline():
+    now = [NOW]
+    with duckdb.connect() as db:
+        budget = CandidateBudget(lambda: 0, wall_clock=lambda: now[0], connection=db)
+        now[0] -= timedelta(seconds=1)
+        with pytest.raises(AttemptDenied, match="UTC_CLOCK_ROLLBACK"):
+            budget.charge("jupiter")
+        now[0] = NOW + timedelta(minutes=16)
+        with pytest.raises(AttemptDenied, match="REQUEST_OUT_OF_SCOPE"):
+            budget.charge("jupiter", protection=True)
+        assert db.execute("SELECT count(*) FROM adaptive_candidate_budget_events").fetchone() == (0,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{}, {"pairAddress": OTHER}, {"chainId": "ethereum"}])
+async def test_pinned_market_requires_exact_pair(change):
+    async def handler(request):
+        assert request.method == "GET"
+        assert str(request.url).rstrip("?") == f"https://dexscreener.invalid/latest/dex/pairs/solana/{MID}"
+        return httpx.Response(200, json={"pairs": [{
+            "chainId": "solana", "pairAddress": MID, "dexId": "raydium",
+            "baseToken": {"address": BONK}, "quoteToken": {"address": SOL_MINT},
+            "priceNative": "0.25", "liquidity": {"usd": 15000},
+        } | change]})
+
+    budget = CandidateBudget(lambda: 0)
+    if change:
+        with pytest.raises(CandidateQuoteRejected, match="PINNED_MARKET_UNAVAILABLE"):
+            await fetch_pinned_market(httpx.MockTransport(handler), budget, lambda: NOW,
+                                      pool=MID, mint=BONK, dex="raydium", protection=True)
+    else:
+        mark = await fetch_pinned_market(httpx.MockTransport(handler), budget, lambda: NOW,
+                                         pool=MID, mint=BONK, dex="raydium", protection=True)
+        assert mark.observed_at == NOW and mark.price_native == 0.25
+    with pytest.raises(AttemptDenied, match="PROTECTION_CADENCE"):
+        budget.charge("dexscreener", protection=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, code", [
+    (b'{"nested": {"key": 1, "key": 2}}', "DUPLICATE_QUOTE_FIELD"),
+    (b'{"key": NaN}', "INVALID_JSON_CONSTANT"),
+    (b'{"key":', "CANDIDATE_TRANSPORT_UNAVAILABLE"),
+])
+async def test_malformed_responses_still_consume_attempt(body, code):
+    handler = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    budget = CandidateBudget(lambda: 0)
+    with pytest.raises(CandidateQuoteRejected, match=code):
+        await fetch_candidate_quote(handler, budget, lambda: NOW,
+                                    input_mint=SOL_MINT, output_mint=BONK, amount=9)
+    for _ in range(3):
+        budget.charge("jupiter")
+    with pytest.raises(AttemptDenied, match="ROLLING_ATTEMPT_LIMIT"):
+        budget.charge("jupiter")
+
+
+@pytest.mark.asyncio
+async def test_token_v2_missing_flag_remains_unknown_and_affirmative_flag_is_preserved():
+    async def handler(request):
+        assert request.url.host == "jupiter.invalid"
+        if request.url.path == "/tokens/v2/search":
+            assert dict(request.url.params) == {"query": BONK}
+            return httpx.Response(200, json=[{"id": BONK}])
+        assert request.url.path == "/tokens/v2/toptrending/5m" and not request.url.query
+        return httpx.Response(200, json=[{"id": BONK, "audit": {"isSus": True}}])
+
+    transport = httpx.MockTransport(handler)
+    budget = CandidateBudget(lambda: 0)
+    assert (await fetch_token_v2_search(transport, budget, lambda: NOW, mint=BONK)).is_sus is None
+    [trending] = await fetch_token_v2_trending(transport, budget, lambda: NOW)
+    assert trending.is_sus is True
+
+
+@pytest.mark.asyncio
+async def test_transport_denies_arbitrary_url_and_real_transport_before_charge():
+    budget = CandidateBudget(lambda: 0)
+    with pytest.raises(CandidateQuoteRejected, match="INVALID_TOKEN_REQUEST"):
+        await fetch_token_v2_search(None, budget, lambda: NOW, mint="https://example.invalid")
+    with pytest.raises(CandidateQuoteRejected, match="CANDIDATE_MOCK_TRANSPORT_REQUIRED"):
+        await fetch_token_v2_search(None, budget, lambda: NOW, mint=BONK)
+    for _ in range(4):
+        budget.charge("jupiter")

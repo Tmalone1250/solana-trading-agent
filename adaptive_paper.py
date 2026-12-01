@@ -22,7 +22,7 @@ from pydantic import (
     PositiveInt, StringConstraints, ValidationError, model_validator,
 )
 
-from adaptive_budget import CandidateBudget
+from adaptive_budget import AttemptDenied, CandidateBudget
 from adaptive_candidate_settlement import (
     NETWORK_FEE_SOL, BoundCandidateQuote, SettlementIdentity, SyntheticSafety, check_entry_quote,
 )
@@ -217,9 +217,6 @@ class AdaptivePaperRuntime:
             raise TypeError("An offline HTTP handler is required")
         if self.profile.quote_policy == "metis_candidate" and resume:
             raise AdaptiveRejected("CANDIDATE_RESUME_DISABLED")
-        self._candidate_budget = (
-            CandidateBudget(self._monotonic) if self.profile.quote_policy == "metis_candidate" else None
-        )
         self._config = self.profile.execution_checks()
         self._transport = httpx.MockTransport(handler)
         self._approvals: dict[str, _Approval] = {}
@@ -230,6 +227,15 @@ class AdaptivePaperRuntime:
             self._db = self._open_database(db_path, resume)
         except BaseException:
             os.close(self._directory_fd)
+            raise
+        try:
+            self._candidate_budget = (
+                CandidateBudget(self._monotonic, wall_clock=self._clock,
+                                connection=self._db._conn, lock=self._db._lock)
+                if self._candidate else None
+            )
+        except BaseException:
+            self.close()
             raise
 
     @property
@@ -261,6 +267,12 @@ class AdaptivePaperRuntime:
         ).fetchone()[0]
         if total is not None and total <= Decimal("-0.03"):
             raise AdaptiveRejected("CANDIDATE_SESSION_LOSS_HIT")
+
+    def _require_candidate_entry_reserve(self):
+        try:
+            self._candidate_budget.require_entry_reserve()
+        except AttemptDenied as exc:
+            raise AdaptiveRejected(str(exc)) from None
 
     @staticmethod
     def _settlement_identity(order, request, *, approval=None, decimals=None):
@@ -438,8 +450,14 @@ class AdaptivePaperRuntime:
     async def inspect_candidate_quote(
         self, order: PendingOrder,
     ) -> CandidateQuote:
-        """Exercise the selected quote contract with the runtime's synthetic transport."""
-        if self.profile.quote_policy != "metis_candidate" or order.side not in ("BUY", "SELL"):
+        """Inspect a quote using ordinary capacity, including SELL previews."""
+        if self._exit_claims:
+            raise AdaptiveRejected("EXIT_ALREADY_IN_FLIGHT")
+        return await self._candidate_quote(order, protection=False)
+
+    async def _candidate_quote(self, order: PendingOrder, *, protection: bool) -> CandidateQuote:
+
+        if not self._candidate or order.side not in ("BUY", "SELL"):
             raise AdaptiveRejected("CANDIDATE_POLICY_REQUIRED")
         if not is_valid_pool_address(order.pair_address, mint=order.mint) or not order.dex_id:
             raise AdaptiveRejected("INVALID_OBSERVATION_IDENTITY")
@@ -448,10 +466,14 @@ class AdaptivePaperRuntime:
         started_at, observed_at = self._monotonic(), self._clock()
         if not math.isfinite(started_at) or observed_at.utcoffset() is None:
             raise AdaptiveRejected("INVALID_CANDIDATE_CLOCK")
-        response = await fetch_candidate_quote(
-            self._transport, self._candidate_budget, self._clock,
-            input_mint=input_mint, output_mint=output_mint, amount=order.amount_atomic,
-        )
+        try:
+            response = await fetch_candidate_quote(
+                self._transport, self._candidate_budget, self._clock,
+                input_mint=input_mint, output_mint=output_mint, amount=order.amount_atomic,
+                protection=protection,
+            )
+        except AttemptDenied as exc:
+            raise AdaptiveRejected(str(exc)) from None
         receipt = validate_metis_candidate(
             response, input_mint=input_mint, output_mint=output_mint, amount=order.amount_atomic,
             observed_at=observed_at, started_at=started_at,
@@ -540,10 +562,12 @@ class AdaptivePaperRuntime:
                 raise AdaptiveRejected("REENTRY_DISABLED")
             if self._candidate:
                 self._candidate_loss_check()
+                self._require_candidate_entry_reserve()
+            slots = 1 if self._candidate else self.profile.max_positions
             spent = order.amount_atomic / LAMPORTS_PER_SOL
             reservation, rejection = db.reserve_buy_slot(
                 lane="chart", mint=request.mint, required_sol=spent, tx_fee_sol=fee,
-                max_lane_positions=self.profile.max_positions, max_open_positions=self.profile.max_positions,
+                max_lane_positions=slots, max_open_positions=slots,
                 daily_max_loss_pct=self.profile.daily_loss_fraction,
                 paper_min_sol_reserve=self.profile.min_cash_sol,
                 max_nominal_exposure_sol=self.profile.max_exposure_sol,
@@ -556,7 +580,9 @@ class AdaptivePaperRuntime:
             if self._candidate:
                 safety = self._candidate_safety_for(order.mint, safety_started)
                 identity = self._settlement_identity(order, request, approval=snapshot.evidence)
-                candidate = BoundCandidateQuote(identity, await self.inspect_candidate_quote(order))
+                candidate = BoundCandidateQuote(
+                    identity, await self._candidate_quote(order, protection=False),
+                )
                 out, quote, requested_at = candidate.quote.simulated_output, None, candidate.quote.observed_at
             else:
                 await _validate_e4e_pre_execution_safety(
@@ -659,7 +685,9 @@ class AdaptivePaperRuntime:
             candidate = None
             if self._candidate:
                 identity_bound = self._settlement_identity(order, request, decimals=position["decimals"])
-                candidate = BoundCandidateQuote(identity_bound, await self.inspect_candidate_quote(order))
+                candidate = BoundCandidateQuote(
+                    identity_bound, await self._candidate_quote(order, protection=True),
+                )
                 out, quote, requested_at = candidate.quote.simulated_output, None, candidate.quote.observed_at
             else:
                 quote, out, requested_at = await self._quote(order, client)
@@ -716,6 +744,7 @@ class AdaptivePaperRuntime:
             now = self._clock()
             candidate.check(identity, now, self._monotonic())
             if safety is not None:
+                self._require_candidate_entry_reserve()
                 safety.assert_safe(order.mint, now)
                 if (now - identity.approval[1]).total_seconds() > 15:
                     raise AdaptiveRejected("CANDIDATE_APPROVAL_OR_MARK_STALE")
